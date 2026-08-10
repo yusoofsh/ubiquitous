@@ -100,18 +100,25 @@ class Outbox:
             if "verdict_json" not in cols:
                 conn.execute("ALTER TABLE events ADD COLUMN verdict_json TEXT")
 
-    def enqueue(self, channel: str, source_id: str, sender, received_at, text, metadata) -> str:
-        """Insert a new event. Returns its id; raises ValueError on duplicate."""
+    def enqueue(self, channel: str, source_id: str, sender, received_at, text, metadata,
+                verdict: dict | None = None) -> str:
+        """Insert a new event. Returns its id; raises ValueError on duplicate.
+
+        When ``verdict`` is given, the event is inserted directly into the
+        classified state so the notifier can pick it up without a second
+        classifier pass.
+        """
         event_id = uuid.uuid4().hex
         text_enc = self._fernet.encrypt((text or "").encode("utf-8")).decode("ascii")
+        status = STATUS_CLASSIFIED if verdict is not None else STATUS_QUEUED
         with self._session() as conn:
             try:
                 conn.execute(
                     """
                     INSERT INTO events
                         (id, channel, source_id, sender, received_at, text_enc,
-                         metadata_json, status, attempts, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+                         metadata_json, verdict_json, status, attempts, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                     """,
                     (
                         event_id,
@@ -121,7 +128,8 @@ class Outbox:
                         received_at,
                         text_enc,
                         json.dumps(metadata or {}),
-                        STATUS_QUEUED,
+                        json.dumps(verdict) if verdict is not None else None,
+                        status,
                         _now(),
                     ),
                 )
@@ -175,6 +183,21 @@ class Outbox:
             )
             return cur.rowcount == 1
 
+    def consume(self, event_id: str) -> bool:
+        """Ack a buffered event regardless of its current state.
+
+        The classifier accumulates conversation events without holding them
+        (their leases may expire and return them to queued before the
+        conversation flushes), so it needs a state-independent consume that
+        never touches classified events (those belong to the Hermes puller).
+        """
+        with self._session() as conn:
+            cur = conn.execute(
+                "UPDATE events SET status=?, acked_at=? "
+                "WHERE id=? AND status IN (?, ?)",
+                (STATUS_ACKED, _now(), event_id, STATUS_QUEUED, STATUS_PULLED),
+            )
+            return cur.rowcount == 1
     def fail(self, event_id: str) -> str:
         """Mark a pulled event failed; returns its new status."""
         with self._session() as conn:
@@ -343,6 +366,7 @@ class OutboxHTTP(BaseHTTPRequestHandler):
                     received_at=body.get("received_at"),
                     text=body.get("text", ""),
                     metadata=body.get("metadata", {}),
+                    verdict=body.get("verdict"),
                 )
                 self._send(201, {"id": event_id})
             except ValueError as exc:
@@ -352,6 +376,9 @@ class OutboxHTTP(BaseHTTPRequestHandler):
                 self._send(500, {"error": "internal"})
         elif path == "/ack":
             ok = self.outbox.ack(body.get("id", ""))
+            self._send(200 if ok else 404, {"ok": ok})
+        elif path == "/consume":
+            ok = self.outbox.consume(body.get("id", ""))
             self._send(200 if ok else 404, {"ok": ok})
         elif path == "/fail":
             status = self.outbox.fail(body.get("id", ""))

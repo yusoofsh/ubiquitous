@@ -56,6 +56,26 @@ class OutboxTest(unittest.TestCase):
         event_id = self.outbox.enqueue("himalaya", "h1", None, None, "x", {})
         self.assertFalse(self.outbox.ack(event_id))
 
+    def test_consume_from_queued(self):
+        event_id = self.outbox.enqueue("wacli", "c1", None, None, "x", {})
+        self.assertTrue(self.outbox.consume(event_id))
+        self.assertEqual(self.outbox.stats()[STATUS_ACKED], 1)
+        self.assertEqual(self.outbox.stats()[STATUS_QUEUED], 0)
+
+    def test_consume_from_pulled(self):
+        event_id = self.outbox.enqueue("wacli", "c2", None, None, "x", {})
+        self.outbox.next()
+        self.assertTrue(self.outbox.consume(event_id))
+        self.assertEqual(self.outbox.stats()[STATUS_ACKED], 1)
+
+    def test_consume_never_touches_classified(self):
+        event_id = self.outbox.enqueue(
+            "wacli", "c3", None, None, "x", {},
+            verdict={"outcome": "notify", "reason": "r", "confidence": 0.9},
+        )
+        self.assertFalse(self.outbox.consume(event_id))
+        self.assertEqual(self.outbox.stats()[STATUS_CLASSIFIED], 1)
+
     def test_hold_then_next_classified(self):
         event_id = self.outbox.enqueue("wacli", "wa-hold", None, None, "work", {})
         self.outbox.next()
@@ -151,6 +171,18 @@ class OutboxTest(unittest.TestCase):
             "SELECT text_enc FROM events WHERE id=?", (event_id,)
         )
         self.assertNotIn("topsecret", row[0])
+
+    def test_enqueue_with_verdict_lands_classified(self):
+        event_id = self.outbox.enqueue(
+            "wacli", "conv-abc", "sender", None, "full context",
+            {"chat": "628@s.whatsapp.net"},
+            verdict={"outcome": "investigate", "reason": "degraded", "confidence": 0.9},
+        )
+        self.assertEqual(self.outbox.stats()[STATUS_CLASSIFIED], 1)
+        self.assertEqual(self.outbox.stats()[STATUS_QUEUED], 0)
+        event = self.outbox.next_classified()
+        self.assertEqual(event["id"], event_id)
+        self.assertEqual(event["verdict"]["outcome"], "investigate")
 
 
 if __name__ == "__main__":
