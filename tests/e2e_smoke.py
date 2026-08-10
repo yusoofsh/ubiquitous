@@ -20,7 +20,7 @@ from pathlib import Path
 OUTBOX_URL = os.environ.get("OUTBOX_URL", "http://100.100.100.101:8646")
 JOBS_JSON = os.path.expanduser("~/.hermes/cron/jobs.json")
 ENV_FILE = os.path.expanduser("~/.hermes/.env")
-POLL_SECONDS = 150
+POLL_SECONDS = 240  # cover a full notifier tick (2m) plus slack
 
 
 def token() -> str:
@@ -94,9 +94,9 @@ def main() -> int:
         if work_job_exists(job_name):
             print(f"PASS: work job {job_name} created (notifier fired)")
             break
-        time.sleep(10)
+        time.sleep(5)
     else:
-        print("FAIL: work job never appeared within 150s")
+        print(f"FAIL: work job never appeared within {POLL_SECONDS}s")
         return 1
 
     # Cleanup: remove the smoke job (the agent run may be mid-flight; the
@@ -106,6 +106,17 @@ def main() -> int:
         capture_output=True, text=True, timeout=30,
     )
     print(f"cleanup: hermes cron remove -> exit {r.returncode}")
+    # Drop the registry entry so the notifier's cleanup never flags the
+    # removed smoke job as a failure.
+    try:
+        reg_path = Path(os.path.expanduser("~/.hermes/agent_work/jobs.json"))
+        reg = json.loads(reg_path.read_text())
+        if job_name in reg.get("jobs", {}):
+            del reg["jobs"][job_name]
+            reg_path.write_text(json.dumps(reg, indent=1))
+            print("cleanup: registry entry removed")
+    except Exception as exc:
+        print(f"cleanup warning: registry tidy failed: {exc}")
     return 0
 
 
