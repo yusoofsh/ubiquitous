@@ -8,6 +8,11 @@ outbox event only after Hermes accepts the POST.
 
 Secrets: OUTBOX_TOKEN (bearer) and HERMES_WEBHOOK_SECRET, either as env vars
 or from ~/.hermes/hermes_pull.env (0600).
+
+T09 behavior: a verdict of draft-issue auto-creates a GitHub issue in
+yusoofsh/ubiquitous (personal-repo auto-create, no preview, per operator
+decision 2026-08-10). Client-org repos stay approval-gated and are not part
+of this auto path. All other verdicts go to Hermes for Telegram delivery.
 """
 
 import argparse
@@ -15,6 +20,7 @@ import hashlib
 import hmac
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -25,6 +31,8 @@ OUTBOX_URL = os.environ.get("OUTBOX_URL", "http://100.100.100.101:8646")
 HERMES_WEBHOOK_URL = os.environ.get(
     "HERMES_WEBHOOK_URL", "http://127.0.0.1:8644/webhooks/inbound-classified"
 )
+AUTO_ISSUE_REPO = os.environ.get("AUTO_ISSUE_REPO", "yusoofsh/ubiquitous")
+AUTO_ISSUE_LABEL = os.environ.get("AUTO_ISSUE_LABEL", "inbound-classified")
 ENV_FILE = os.path.expanduser("~/.hermes/hermes_pull.env")
 HEARTBEAT_FILE = os.path.expanduser("~/.hermes/hermes_pull.heartbeat")
 
@@ -73,6 +81,40 @@ def post_to_hermes(secret: str, event: dict) -> bool:
         return False
 
 
+def create_issue(event: dict) -> bool:
+    """Auto-create a GitHub issue for a draft-issue verdict (personal repo)."""
+    verdict = event.get("verdict") or {}
+    text = event.get("text") or ""
+    first_line = (text.strip().splitlines() or [""])[0]
+    title = first_line[:80] or f"{event.get('channel', 'inbound')} request"
+    body = (
+        f"Auto-classified inbound request (draft-issue).\n\n"
+        f"- channel: {event.get('channel')}\n"
+        f"- source: {event.get('source_id')}\n"
+        f"- sender: {event.get('sender') or 'unknown'}\n"
+        f"- received: {event.get('received_at') or 'unknown'}\n"
+        f"- classifier: {verdict.get('outcome')} "
+        f"(confidence {verdict.get('confidence', 0):.2f})\n"
+        f"- reason: {verdict.get('reason') or ''}\n\n"
+        f"## Request\n\n{text[:2000]}\n"
+    )
+    cmd = [
+        "gh", "issue", "create",
+        "--repo", AUTO_ISSUE_REPO,
+        "--title", title,
+        "--body", body,
+        "--label", AUTO_ISSUE_LABEL,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            print(f"issue create failed: {r.stderr[:200]}", file=sys.stderr)
+        return r.returncode == 0
+    except Exception as exc:
+        print(f"issue create error: {exc}", file=sys.stderr)
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -92,11 +134,21 @@ def main() -> int:
         code, event = outbox_request(token, "GET", "/next-classified")
         if code == 200 and event:
             if args.dry_run:
+                verdict = event.get("verdict") or {}
+                dest = "issue" if verdict.get("outcome") == "draft-issue" else "hermes"
                 print(f"[dry-run] would deliver {event['id'][:8]} "
-                      f"channel={event['channel']} text={event.get('text', '')[:60]!r}")
+                      f"channel={event['channel']} via={dest} "
+                      f"outcome={verdict.get('outcome')} "
+                      f"text={event.get('text', '')[:60]!r}")
                 pulled += 1
             else:
-                if post_to_hermes(secret, event):
+                verdict = event.get("verdict") or {}
+                delivered = False
+                if verdict.get("outcome") == "draft-issue":
+                    delivered = create_issue(event)
+                else:
+                    delivered = post_to_hermes(secret, event)
+                if delivered:
                     outbox_request(token, "POST", "/ack", {"id": event["id"]})
                     pulled += 1
         elif code == 204:

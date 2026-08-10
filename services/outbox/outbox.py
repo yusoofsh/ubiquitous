@@ -82,6 +82,7 @@ class Outbox:
                     received_at TEXT,
                     text_enc TEXT,
                     metadata_json TEXT,
+                    verdict_json TEXT,
                     status TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
@@ -94,6 +95,10 @@ class Outbox:
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(status, created_at)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_events_pulled ON events(status, leased_until)")
+            # Migration for existing databases (verdict_json added later).
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+            if "verdict_json" not in cols:
+                conn.execute("ALTER TABLE events ADD COLUMN verdict_json TEXT")
 
     def enqueue(self, channel: str, source_id: str, sender, received_at, text, metadata) -> str:
         """Insert a new event. Returns its id; raises ValueError on duplicate."""
@@ -192,12 +197,15 @@ class Outbox:
             )
             return STATUS_QUEUED
 
-    def hold(self, event_id: str) -> bool:
+    def hold(self, event_id: str, verdict: dict | None = None) -> bool:
         """Move a pulled event to classified (waiting for Hermes)."""
         with self._session() as conn:
             cur = conn.execute(
-                "UPDATE events SET status=?, leased_until=NULL WHERE id=? AND status=?",
-                (STATUS_CLASSIFIED, event_id, STATUS_PULLED),
+                "UPDATE events SET status=?, leased_until=NULL, verdict_json=? "
+                "WHERE id=? AND status=?",
+                (STATUS_CLASSIFIED,
+                 json.dumps(verdict) if verdict is not None else None,
+                 event_id, STATUS_PULLED),
             )
             return cur.rowcount == 1
 
@@ -208,7 +216,7 @@ class Outbox:
             row = conn.execute(
                 """
                 SELECT id, channel, source_id, sender, received_at, text_enc,
-                       metadata_json, attempts
+                       metadata_json, verdict_json, attempts
                 FROM events
                 WHERE status = ?
                 ORDER BY created_at
@@ -219,7 +227,7 @@ class Outbox:
             if row is None:
                 return None
             (event_id, channel, source_id, sender, received_at,
-             text_enc, metadata_json, attempts) = row
+             text_enc, metadata_json, verdict_json, attempts) = row
             conn.execute(
                 "UPDATE events SET status=?, leased_until=? WHERE id=?",
                 (STATUS_PULLED, now + lease_seconds, event_id),
@@ -236,6 +244,7 @@ class Outbox:
                 "received_at": received_at,
                 "text": text,
                 "metadata": json.loads(metadata_json or "{}"),
+                "verdict": json.loads(verdict_json) if verdict_json else None,
                 "attempts": attempts,
             }
 
@@ -257,8 +266,17 @@ class Outbox:
             # Expired leases return to queued.
             conn.execute(
                 "UPDATE events SET status=?, leased_until=NULL "
-                "WHERE status=? AND leased_until IS NOT NULL AND leased_until < ?",
+                "WHERE status=? AND leased_until IS NOT NULL AND leased_until < ? "
+                "AND verdict_json IS NULL",
                 (STATUS_QUEUED, STATUS_PULLED, now),
+            )
+            # Expired leases on classified events return to classified
+            # (they carry a verdict and must not be re-classified).
+            conn.execute(
+                "UPDATE events SET status=?, leased_until=NULL "
+                "WHERE status=? AND leased_until IS NOT NULL AND leased_until < ? "
+                "AND verdict_json IS NOT NULL",
+                (STATUS_CLASSIFIED, STATUS_PULLED, now),
             )
             # Unacknowledged events older than 7 days dead-letter.
             conn.execute(
@@ -339,7 +357,7 @@ class OutboxHTTP(BaseHTTPRequestHandler):
             status = self.outbox.fail(body.get("id", ""))
             self._send(200, {"status": status})
         elif path == "/hold":
-            ok = self.outbox.hold(body.get("id", ""))
+            ok = self.outbox.hold(body.get("id", ""), body.get("verdict"))
             self._send(200 if ok else 404, {"ok": ok})
         else:
             self._send(404, {"error": "not found"})

@@ -59,11 +59,12 @@ class OutboxTest(unittest.TestCase):
     def test_hold_then_next_classified(self):
         event_id = self.outbox.enqueue("wacli", "wa-hold", None, None, "work", {})
         self.outbox.next()
-        self.assertTrue(self.outbox.hold(event_id))
+        self.assertTrue(self.outbox.hold(event_id, {"outcome": "investigate", "confidence": 0.9}))
         self.assertEqual(self.outbox.stats()[STATUS_CLASSIFIED], 1)
         event = self.outbox.next_classified()
         self.assertEqual(event["id"], event_id)
         self.assertEqual(event["text"], "work")
+        self.assertEqual(event["verdict"]["outcome"], "investigate")
 
     def test_hold_requires_pulled(self):
         event_id = self.outbox.enqueue("wacli", "wa-hold2", None, None, "x", {})
@@ -74,6 +75,16 @@ class OutboxTest(unittest.TestCase):
         self.outbox.next()
         self.outbox.hold(event_id)
         self.assertIsNone(self.outbox.next())
+
+    def test_lease_expiry_returns_classified_to_classified(self):
+        event_id = self.outbox.enqueue("wacli", "wa-hold4", None, None, "x", {})
+        self.outbox.next()
+        self.outbox.hold(event_id, {"outcome": "notify"})
+        self.outbox.next_classified(lease_seconds=1)
+        time.sleep(1.1)
+        self.outbox.sweep()
+        self.assertEqual(self.outbox.stats()[STATUS_CLASSIFIED], 1)
+        self.assertEqual(self.outbox.stats()[STATUS_QUEUED], 0)
 
     def test_five_failures_dead_letter(self):
         event_id = self.outbox.enqueue("wacli", "wa-fail", None, None, "x", {})

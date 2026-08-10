@@ -88,7 +88,14 @@ def main() -> int:
                             # draft-issue, urgent, notify, needs-triage).
                             _request("POST", "/ack", {"id": event["id"]})
                         else:
-                            _request("POST", "/hold", {"id": event["id"]})
+                            _request("POST", "/hold", {
+                                "id": event["id"],
+                                "verdict": {
+                                    "outcome": result["outcome"],
+                                    "reason": result.get("reason", ""),
+                                    "confidence": result.get("confidence", 0.0),
+                                },
+                            })
                     processed += 1
         if args.once:
             break
