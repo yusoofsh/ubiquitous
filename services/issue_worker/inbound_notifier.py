@@ -59,7 +59,11 @@ WORK_CHECKOUT = os.environ.get(
     "WORKER_CHECKOUT", "/Users/yusoofsh/Developer/Playground/ubiquitous"
 )
 WORK_OUTCOMES = {"draft-issue", "investigate", "urgent", "advise"}
-WORK_STALE_SECONDS = 1800  # a run older than this with no session id is a failure
+WORK_STALE_SECONDS = 600  # file silence this long without a session id => failure
+# Restricted toolset: no cronjob/discord/kanban/homeassistant so a working
+# agent cannot mutate the scheduler or send platform messages behind the
+# operator's back. Everything else needed for real work stays.
+WORK_TOOLSETS = "terminal,file,skills,session_search,memory,context_engine,delegation,browser"
 HERMES_BIN = os.environ.get(
     "HERMES_BIN",
     "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
@@ -102,9 +106,9 @@ def spawn_agent_work(event: dict) -> bool:
     out = Path(WORK_DIR) / f"{event['id']}.out"
     if out.exists():
         return False
-    cmd = HERMES_BIN.split() + [
+    cmd = HERMES_BIN.split()[:1] + ["-u"] + HERMES_BIN.split()[1:] + [
         "chat", "-q", work_prompt(event),
-        "-Q", "--safe-mode", "--in", WORK_CHECKOUT,
+        "-Q", "--safe-mode", "--in", WORK_CHECKOUT, "-t", WORK_TOOLSETS,
     ]
     with open(out, "w") as f:
         try:
