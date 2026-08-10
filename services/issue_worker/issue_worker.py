@@ -49,6 +49,7 @@ DISPATCH_GRACE_SECONDS = 20  # wait after spawn before treating pid as dead
 STALE_WORKING_SECONDS = 7200  # 2h without a live pid => re-claim
 HEARTBEAT_SECONDS = 600  # progress post cadence while working
 MAX_DISPATCH_ATTEMPTS = 3  # re-dispatch when a run dies without a report
+CLOSE_PROPAGATION_SECONDS = 90  # skip re-claiming an issue right after close
 HERMES_BIN = os.environ.get(
     "HERMES_BIN",
     "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
@@ -66,8 +67,10 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     Path(STATE_FILE).parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_FILE, "w") as f:
+    tmp = Path(STATE_FILE).with_suffix(".tmp")
+    with open(tmp, "w") as f:
         json.dump(state, f, indent=1)
+    os.replace(tmp, STATE_FILE)
 
 
 def gh(*args: str) -> str:
@@ -205,15 +208,27 @@ def _terminate_pid(pid) -> None:
         pass
 
 
-def find_session_id(issue_number: int) -> str | None:
-    """Locate the newest hermes session whose prompt names this issue."""
+def find_session_id(issue_number: int, after: float | None = None) -> str | None:
+    """Locate the newest hermes session whose dispatch prompt names this issue.
+
+    The dispatch prompt always starts with "Work on GitHub issue #N in this
+    checkout." (user role, first message). A loose substring search is not
+    enough: the operator's Discord conversation may mention the same issue
+    and keep getting newer rows, hijacking the lookup. ``after`` (epoch)
+    optionally requires the match to be newer than a dispatch start.
+    """
     try:
         import sqlite3
         conn = sqlite3.connect(STATE_DB, timeout=5)
+        where = "content LIKE ? AND role='user'"
+        params = [f"Work on GitHub issue #{issue_number}%"]
+        if after:
+            where += " AND timestamp >= ?"
+            params.append(after - 5)
         row = conn.execute(
-            "SELECT session_id FROM messages WHERE content LIKE ? "
+            f"SELECT session_id FROM messages WHERE {where} "
             "ORDER BY rowid DESC LIMIT 1",
-            (f"%issue #{issue_number}%",),
+            params,
         ).fetchone()
         conn.close()
         return row[0] if row else None
@@ -350,7 +365,8 @@ def tick() -> str:
 
         # Live progress heartbeat.
         if pid_alive and elapsed - (current.get("last_heartbeat_at") or 0) >= HEARTBEAT_SECONDS:
-            sid = current.get("session_id") or find_session_id(current["number"])
+            sid = (current.get("session_id")
+                   or find_session_id(current["number"], after=current.get("started")))
             count, snippet = session_progress(sid) if sid else (0, "")
             current["session_id"] = sid
             current["last_heartbeat_at"] = time.time()
@@ -409,6 +425,12 @@ def tick() -> str:
             )
             state["history"].append(current)
             state["current"] = None
+            # GitHub's issue list can lag the close; remember it so the claim
+            # path below does not re-claim the issue we just closed.
+            state["closed_recently"] = {
+                **state.get("closed_recently", {}),
+                str(current["number"]): time.time(),
+            }
             save_state(state)
             out = (
                 f"#{current['number']} {current.get('title', '')} [closed] — "
@@ -417,15 +439,20 @@ def tick() -> str:
 
     if not state.get("current"):
         issues = open_issues()
+        closed_recently = state.get("closed_recently", {})
         if issues:
             issue = issues[0]
+            if (time.time() - closed_recently.get(str(issue["number"]), 0)
+                    < CLOSE_PROPAGATION_SECONDS):
+                return out
             claim(issue)
+            spawned_at = time.time()
             pid = dispatch_hermes(
                 issue["number"], issue["title"], issue.get("body") or ""
             )
             session_id = None
             for _ in range(10):
-                session_id = find_session_id(issue["number"])
+                session_id = find_session_id(issue["number"], after=spawned_at)
                 if session_id:
                     break
                 time.sleep(0.5)
