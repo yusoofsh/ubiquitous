@@ -1,0 +1,64 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "classifier"))
+
+from gate import gate  # noqa: E402
+
+
+class GateTest(unittest.TestCase):
+    def test_keeps_work_request(self):
+        keep, reason = gate({
+            "channel": "wacli", "text": "please check the deploy for electgo",
+            "sender": "6281111@s.whatsapp.net",
+            "metadata": {"chat": "6281111@s.whatsapp.net"},
+        })
+        self.assertTrue(keep)
+        self.assertEqual(reason, "")
+
+    def test_drops_system_event(self):
+        keep, _ = gate({"channel": "m365-teams", "text": "<systemEventMessage/>", "metadata": {}})
+        self.assertFalse(keep)
+
+    def test_drops_group_non_mention(self):
+        keep, _ = gate({
+            "channel": "wacli", "text": "hello all",
+            "metadata": {"chat": "120363000000000000@g.us"},
+        })
+        self.assertFalse(keep)
+
+    def test_keeps_group_mention(self):
+        keep, _ = gate({
+            "channel": "wacli", "text": "please check @6281234578072",
+            "metadata": {"chat": "120363000000000000@g.us"},
+        })
+        self.assertTrue(keep)
+
+    def test_drops_noise_content(self):
+        keep, _ = gate({"channel": "himalaya", "text": "Your OTP code is 123456", "metadata": {}})
+        self.assertFalse(keep)
+        keep, _ = gate({"channel": "himalaya", "text": "Newsletter digest issue #42", "metadata": {}})
+        self.assertFalse(keep)
+
+    def test_drops_no_reply_sender(self):
+        keep, _ = gate({"channel": "himalaya", "text": "hi", "sender": "noreply@example.com", "metadata": {}})
+        self.assertFalse(keep)
+
+    def test_drops_media_only(self):
+        keep, _ = gate({
+            "channel": "wacli", "text": "",
+            "metadata": {"has_media": True, "chat": "628@s.whatsapp.net"},
+        })
+        self.assertFalse(keep)
+
+    def test_drops_self_authored_teams(self):
+        keep, _ = gate({
+            "channel": "m365-teams", "text": "status update", "sender": "yusoof.sh@dsg.id",
+            "metadata": {},
+        })
+        self.assertFalse(keep)
+
+
+if __name__ == "__main__":
+    unittest.main()
