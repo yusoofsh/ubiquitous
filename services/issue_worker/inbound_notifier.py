@@ -147,36 +147,53 @@ def _set_job_toolsets(name: str) -> None:
 
 def spawn_work_job(event: dict, env: dict) -> str | None:
     """Mint a thread, create a one-shot agent cron job delivering into it,
-    and fire it. Returns the thread link for the announcement, or None."""
+    and let the scheduler fire it (~1 min). Returns the thread link for the
+    announcement, or None. Idempotent: an existing job for this event (e.g.
+    after a crashed tick) is reused instead of minting a duplicate."""
     token = env.get("DISCORD_BOT_TOKEN", "")
     channel = env.get("DISCORD_HOME_CHANNEL", "")
     if not token or not channel:
         print("missing DISCORD_BOT_TOKEN/HOME_CHANNEL for work job",
               file=sys.stderr)
         return None
+    name = f"work-{event['id'][:8]}"
+    # Reuse an existing job for this event (crashed earlier tick, retry).
+    try:
+        data = json.loads(Path(JOBS_JSON).read_text())
+        for job in data.get("jobs", {}).values():
+            if isinstance(job, dict) and job.get("name") == name:
+                deliver = job.get("deliver") or ""
+                parts = deliver.split(":")
+                thread_id = parts[2] if len(parts) >= 3 else ""
+                guild_id = job.get("origin", {}).get("guild_id") if isinstance(
+                    job.get("origin"), dict) else None
+                if thread_id:
+                    state = load_json(WORK_JOBS_FILE, {"jobs": {}})
+                    state["jobs"][name] = {
+                        "thread": f"https://discord.com/channels/"
+                                  f"{guild_id or channel}/{thread_id}",
+                        "created_at": time.time(),
+                    }
+                    save_json(WORK_JOBS_FILE, state)
+                    return state["jobs"][name]["thread"]
+    except Exception as exc:
+        print(f"work job reuse check failed: {exc}", file=sys.stderr)
     thread = mint_work_thread(token, channel, subject(event))
     if not thread:
         return None
     thread_id = thread.get("id", "")
     guild_id = thread.get("guild_id", "")
     link = f"https://discord.com/channels/{guild_id}/{thread_id}"
-    name = f"work-{event['id'][:8]}"
     deliver = f"discord:{channel}:{thread_id}"
     cmd = [
-        "hermes", "cron", "create", "0 0 1 1 *", work_prompt(event),
+        "hermes", "cron", "create", "1m", work_prompt(event),
         "--name", name, "--deliver", deliver, "--repeat", "1",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if r.returncode != 0:
         print(f"work job create failed: {r.stderr[:200]}", file=sys.stderr)
         return None
     _set_job_toolsets(name)
-    r2 = subprocess.run(
-        ["hermes", "cron", "run", name],
-        capture_output=True, text=True, timeout=60,
-    )
-    if r2.returncode != 0:
-        print(f"work job fire failed: {r2.stderr[:200]}", file=sys.stderr)
     # Remember the job so later ticks can remove it once it has run.
     state = load_json(WORK_JOBS_FILE, {"jobs": {}})
     state["jobs"][name] = {"thread": link, "created_at": time.time()}
@@ -394,7 +411,11 @@ def tick() -> str:
         # Native worker: work-worthy outcomes get a dedicated Discord thread
         # and a gateway agent run that delivers into it (see + steer there).
         if outcome in WORK_OUTCOMES:
-            link = spawn_work_job(event, env)
+            try:
+                link = spawn_work_job(event, env)
+            except Exception as exc:
+                print(f"work job error: {exc}", file=sys.stderr)
+                link = None
             if link:
                 posts.append(
                     f"{subject(event)} [agent work] — {link} "
