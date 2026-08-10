@@ -32,6 +32,7 @@ STATE_FILE = os.path.expanduser("~/.hermes/thread_state.json")
 
 IMMEDIATE = {"urgent", "notify", "needs-triage"}
 DIGESTED = {"advise", "investigate"}
+MAX_PER_TICK = int(os.environ.get("NOTIFIER_MAX_PER_TICK", "5"))
 
 ROUTING = [
     ("dsgid/electgo", ("electgo",)),
@@ -182,28 +183,33 @@ def tick() -> str:
         return ""
     out = ""
 
-    # 1. One immediate classified event, if any.
-    code, event = outbox_request(token, "GET", "/next-classified")
-    if code == 200 and event:
+    # 1. Drain up to MAX_PER_TICK classified events. Multiple thread posts
+    # are joined with a blank line; draft-issue posts print their issue URL.
+    posts = []
+    for _ in range(MAX_PER_TICK):
+        code, event = outbox_request(token, "GET", "/next-classified")
+        if code != 200 or not event:
+            break
         verdict = event.get("verdict") or {}
         outcome = verdict.get("outcome", "")
         if outcome in IMMEDIATE:
-            out = format_event(event, outcome)
+            posts.append(format_event(event, outcome))
         elif outcome in DIGESTED:
             digest = load_json(DIGEST_FILE, {"items": []})
             digest["items"].append(format_event(event, outcome))
             save_json(DIGEST_FILE, digest)
-            out = ""  # silent; flushed at digest time
         elif outcome == "draft-issue":
             repo = route_repo(event)
             url = create_issue(event, repo)
             if url:
                 add_to_project(url)
-                out = (
-                    f"{subject(event)} [draft-issue] -> {url}"
-                )
+                posts.append(f"{subject(event)} [draft-issue] -> {url}")
+            else:
+                posts.append(format_event(event, outcome))
         # ack after formatting regardless of delivery path
         outbox_request(token, "POST", "/ack", {"id": event["id"]})
+    if posts:
+        out = "\n\n".join(posts)
 
     # 2. Digest flush at 09:00 / 17:00 WIB.
     hour = now_wib_hour()
