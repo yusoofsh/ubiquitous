@@ -12,6 +12,20 @@ NOISE_MARKERS = (
 
 NO_REPLY_SENDERS = ("noreply", "no-reply", "no_reply", "donotreply")
 
+# Operator escalation rule: reports of degraded/down/error/outage skip the
+# LLM and classify directly as investigate (deterministic, zero tokens).
+ESCALATION_MARKERS = (
+    "degraded", " down", "erroring", "failing", "outage", "is down",
+)
+
+
+def forced_outcome(event: dict) -> str | None:
+    """Return a forced verdict outcome for operator rules, else None."""
+    text = (event.get("text") or "").lower()
+    if any(marker in text for marker in ESCALATION_MARKERS):
+        return "investigate"
+    return None
+
 
 def gate(event: dict) -> tuple[bool, str]:
     """Return (keep, reason). False means drop before any model call."""

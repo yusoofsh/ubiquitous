@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "classifier"))
 
-from gate import gate  # noqa: E402
+from gate import forced_outcome, gate  # noqa: E402
 
 
 class GateTest(unittest.TestCase):
@@ -80,6 +80,22 @@ class GateTest(unittest.TestCase):
             "metadata": {},
         })
         self.assertFalse(keep)
+
+    def test_forced_outcome_degrades_to_investigate(self):
+        event = {
+            "channel": "wacli",
+            "text": "mas minta tolong cek etools-chatbot status degraded",
+            "metadata": {},
+        }
+        self.assertEqual(forced_outcome(event), "investigate")
+
+    def test_forced_outcome_none_for_plain_check(self):
+        event = {
+            "channel": "wacli",
+            "text": "please check the electgo deploy status today",
+            "metadata": {},
+        }
+        self.assertIsNone(forced_outcome(event))
 
 
 if __name__ == "__main__":

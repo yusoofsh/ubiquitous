@@ -33,6 +33,7 @@ REAL_LABELS = {
 # Synthetic edge cases: (channel, text, metadata, expected).
 SYNTHETIC = [
     ("wacli", "please check the electgo deploy status today", {"chat": "6281111@s.whatsapp.net"}, "notify"),
+    ("wacli", "mas minta tolong cek etools-chatbot status degraded", {"chat": "6281234567890@s.whatsapp.net"}, "investigate"),
     ("wacli", "please investigate why electgo be-user is returning 500s", {"chat": "6281111@s.whatsapp.net"}, "investigate"),
     ("wacli", "please advise on how to secure the k8s ingress", {"chat": "6281111@s.whatsapp.net"}, "advise"),
     ("wacli", "PROD IS DOWN, urgent help", {"chat": "6281111@s.whatsapp.net"}, "urgent"),
