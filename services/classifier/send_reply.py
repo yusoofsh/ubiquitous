@@ -39,12 +39,22 @@ def send_wacli(target: str, text: str) -> tuple[int, str]:
 
 def send_teams(target: str, text: str) -> tuple[int, str]:
     body = json.dumps({"body": {"contentType": "text", "content": text}})
-    return _run(
-        [M365, "request", "--method", "post",
-         "--url", f"https://graph.microsoft.com/v1.0/chats/{target}/messages",
-         "--body", body, "--output", "json"],
-        timeout=120,
-    )
+    tmp = f"/tmp/send_reply_{os.getpid()}.json"
+    with open(tmp, "w") as f:
+        f.write(body)
+    try:
+        return _run(
+            [M365, "request", "--method", "post",
+             "--url", f"https://graph.microsoft.com/v1.0/chats/{target}/messages",
+             "--content-type", "application/json", "-b", f"@{tmp}",
+             "--output", "json"],
+            timeout=120,
+        )
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 def send_mail(target: str, text: str) -> tuple[int, str]:
