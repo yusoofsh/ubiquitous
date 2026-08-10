@@ -225,7 +225,8 @@ class Outbox:
             )
             # Full audit purge after 90 days.
             conn.execute(
-                "DELETE FROM events WHERE status IN (?, ?) AND dead_at < ?",
+                "DELETE FROM events WHERE status IN (?, ?) "
+                "AND COALESCE(dead_at, acked_at) < ?",
                 (STATUS_DEAD, STATUS_ACKED, now - AUDIT_RETENTION_SECONDS),
             )
 

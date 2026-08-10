@@ -101,6 +101,20 @@ class OutboxTest(unittest.TestCase):
         )
         self.assertEqual(row[0], 0)
 
+    def test_acked_audit_purged_after_90_days(self):
+        event_id = self.outbox.enqueue("wacli", "wa-ack-audit", None, None, "x", {})
+        self.outbox.next()
+        self.outbox.ack(event_id)
+        self._update(
+            "UPDATE events SET acked_at=? WHERE id=?",
+            (time.time() - 91 * 24 * 3600, event_id),
+        )
+        self.outbox.sweep()
+        row = self._query_one(
+            "SELECT COUNT(*) FROM events WHERE id=?", (event_id,)
+        )
+        self.assertEqual(row[0], 0)
+
     def test_text_encrypted_at_rest(self):
         event_id = self.outbox.enqueue("wacli", "wa-enc", None, None, "topsecret", {})
         row = self._query_one(
