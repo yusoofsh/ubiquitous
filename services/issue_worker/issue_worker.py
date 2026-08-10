@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
 """Hermes issue worker: work inbound-classified issues to closure (goal).
 
-Polls yusoofsh/ubiquitous for open inbound-classified issues, claims one,
-dispatches a Hermes agent session to work it, posts progress to the
-Telegram/Discord monitoring thread, requests closure approval, and closes
-the issue on approval.
+Runs as a Hermes cron job (--no-agent --script --deliver telegram). Each tick
+is one state-machine pass:
 
-Approval gates: Hermes runs with --safe-mode so dangerous commands prompt
-for approval; issue closure requires an explicit `approve` reply as a
-comment on the issue (the monitoring thread tells the operator where to
-reply, keeping Hermes' Telegram polling untouched). Client-org repos are
-out of scope (ubiquitous only).
+1. working + dispatch PID dead -> move to awaiting-approval, read the dispatch
+   result file for the summary, print "[needs approval] ..." (cron delivers
+   stdout to the thread).
+2. awaiting-approval + "approve #N" comment -> close, print "[closed] ...".
+3. idle -> claim the oldest open inbound-classified issue, spawn the Hermes
+   dispatch detached (PID + result file), print "[working] ...".
+
+Empty stdout = silent tick. The dispatch never blocks a tick: it runs
+detached with start_new_session, its PID is recorded in state, and its output
+goes to ~/.hermes/issue_worker/dispatch.out. Approval gates: Hermes runs with
+--safe-mode; closure requires the operator's "approve #N" comment. Client-org
+repos are out of scope (ubiquitous only).
 """
 
 import argparse
@@ -26,11 +31,17 @@ REPO = os.environ.get("WORKER_REPO", "yusoofsh/ubiquitous")
 LABEL = os.environ.get("WORKER_LABEL", "inbound-classified")
 IN_PROGRESS_LABEL = "in-progress"
 CHECKOUT = os.environ.get(
-    "WORKER_CHECKOUT", os.path.expanduser("~/Developer/Playground/ubiquitous")
+    "WORKER_CHECKOUT", os.path.expanduser("/Users/yusoofsh/ubiquitous")
 )
-THREAD_TARGET = os.environ.get("THREAD_TARGET", "telegram")
 STATE_FILE = os.path.expanduser("~/.hermes/issue_worker_state.json")
 LOCK_FILE = os.path.expanduser("~/.hermes/issue_worker.lock")
+RESULT_DIR = os.path.expanduser("~/.hermes/issue_worker")
+DISPATCH_GRACE_SECONDS = 20  # wait after spawn before treating pid as dead
+STALE_WORKING_SECONDS = 7200  # 2h without a live pid => re-claim
+HERMES_BIN = os.environ.get(
+    "HERMES_BIN",
+    "/Users/yusoofsh/.hermes/hermes-agent/hermes",
+)
 
 
 def load_state() -> dict:
@@ -72,16 +83,8 @@ def claim(issue: dict) -> None:
     )
 
 
-def post_thread(text: str) -> bool:
-    r = subprocess.run(
-        ["hermes", "send", "--to", THREAD_TARGET, "--quiet", text],
-        capture_output=True, text=True, timeout=60,
-    )
-    return r.returncode == 0
-
-
-def dispatch_hermes(issue: dict) -> tuple[bool, str]:
-    """Run a Hermes agent session to work the issue. Returns (ok, tail)."""
+def dispatch_hermes(issue: dict) -> int:
+    """Spawn a detached Hermes agent session; returns its PID."""
     prompt = (
         f"Work on GitHub issue #{issue['number']} in this checkout. "
         f"Title: {issue['title']}\n\n"
@@ -91,14 +94,25 @@ def dispatch_hermes(issue: dict) -> tuple[bool, str]:
         "and how it was verified."
     )
     cmd = [
-        "hermes", "-z", prompt,
+        HERMES_BIN, "-z", prompt,
         "--in", CHECKOUT,
         "--safe-mode",
         "--no-restore-cwd",
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
-    tail = (r.stdout or "")[-2000:] + (r.stderr or "")[-500:]
-    return r.returncode == 0, tail
+    Path(RESULT_DIR).mkdir(parents=True, exist_ok=True)
+    out = open(Path(RESULT_DIR) / "dispatch.out", "a")
+    err = open(Path(RESULT_DIR) / "dispatch.err", "a")
+    proc = subprocess.Popen(
+        cmd, stdout=out, stderr=err, start_new_session=True,
+    )
+    return proc.pid
+
+
+def read_dispatch_result() -> str:
+    path = Path(RESULT_DIR) / "dispatch.out"
+    if not path.exists():
+        return ""
+    return path.read_text(errors="replace")[-2000:]
 
 
 def parse_approval_reply(text: str, issue_number: int) -> bool:
@@ -116,19 +130,84 @@ def close_issue(number: int, comment: str) -> None:
         "--jq", ".state",
     ))
     if state_now == "CLOSED":
-        return  # already closed; nothing to do
+        return
     gh("issue", "comment", str(number), "--repo", REPO, "--body", comment)
     gh("issue", "close", str(number), "--repo", REPO, "--reason", "completed")
+
+
+def tick() -> str:
+    """One state-machine pass. Returns the thread message ("" = silent)."""
+    state = load_state()
+    current = state.get("current")
+    out = ""
+
+    if current and current.get("status") == "working":
+        pid = current.get("dispatch_pid")
+        elapsed = time.time() - current.get("started", time.time())
+        pid_alive = False
+        if pid:
+            try:
+                os.kill(pid, 0)
+                pid_alive = True
+            except OSError:
+                pid_alive = False
+        if (elapsed > DISPATCH_GRACE_SECONDS and not pid_alive) or (
+            elapsed > STALE_WORKING_SECONDS
+        ):
+            current["status"] = "awaiting-approval"
+            current["summary"] = read_dispatch_result()[:300] or "completed"
+            save_state(state)
+            out = (
+                f"[needs approval] #{current['number']} {current['title']} — "
+                "reply `approve #<number>` on the issue to close."
+            )
+
+    if current and current.get("status") == "awaiting-approval":
+        comments = gh(
+            "issue", "view", str(current["number"]), "--repo", REPO,
+            "--json", "comments",
+            "--jq", "[.comments[].body] | join(\"\\n\")",
+        )
+        if parse_approval_reply(comments, current["number"]):
+            close_issue(
+                current["number"],
+                f"Closed by Hermes after operator approval. "
+                f"Summary: {current.get('summary', '')[:500]}",
+            )
+            state["history"].append(current)
+            state["current"] = None
+            save_state(state)
+            out = (
+                f"[closed] #{current['number']} {current.get('title', '')} — "
+                "approved via issue comment"
+            )
+
+    if not state.get("current"):
+        issues = open_issues()
+        if issues:
+            issue = issues[0]
+            claim(issue)
+            pid = dispatch_hermes(issue)
+            state["current"] = {
+                "number": issue["number"],
+                "title": issue["title"],
+                "status": "working",
+                "started": time.time(),
+                "dispatch_pid": pid,
+            }
+            save_state(state)
+            out = f"[working] #{issue['number']} {issue['title']}"
+
+    return out
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--interval", type=float, default=120.0)
+    parser.add_argument("--interval", type=float, default=0.0)
     args = parser.parse_args()
 
-    # Single instance: refuse to start when another worker holds the lock.
     lock = open(LOCK_FILE, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -136,76 +215,15 @@ def main() -> int:
         print("another worker instance is running; exiting", file=sys.stderr)
         return 0
 
-    state = load_state()
-    # Holding the lock means no other worker is alive. Any "working" state
-    # left behind was written by a dead instance (dispatch runs inline under
-    # the lock), so it is stale by definition: release it for re-claiming.
-    current = state.get("current")
-    if current and current.get("status") == "working":
-        print(
-            f"recovering stale working state for #{current['number']} "
-            "(previous worker died mid-dispatch); re-claiming",
-            file=sys.stderr,
-        )
-        state["current"] = None
-        save_state(state)
+    if args.dry_run:
+        print(f"[dry-run] repo={REPO} checkout={CHECKOUT} "
+              f"hermes={HERMES_BIN}")
 
     while True:
-        current = state.get("current")
-        if current and current.get("status") == "awaiting-approval":
-            # Approval is a comment on the issue: "approve #<number>".
-            comments = gh(
-                "issue", "view", str(current["number"]), "--repo", REPO,
-                "--json", "comments",
-                "--jq", "[.comments[].body] | join(\"\\n\")",
-            )
-            if parse_approval_reply(comments, current["number"]):
-                close_issue(
-                    current["number"],
-                    f"Closed by Hermes after operator approval. "
-                    f"Summary: {current.get('summary', '')[:500]}",
-                )
-                post_thread(
-                    f"[closed] #{current['number']} {current.get('title', '')} — "
-                    "approved via issue comment"
-                )
-                state["history"].append(current)
-                state["current"] = None
-                save_state(state)
-
-        if not state.get("current"):
-            issues = open_issues()
-            if issues:
-                issue = issues[0]
-                if args.dry_run:
-                    print(f"[dry-run] would claim #{issue['number']} {issue['title']}")
-                else:
-                    claim(issue)
-                    state["current"] = {
-                        "number": issue["number"],
-                        "title": issue["title"],
-                        "status": "working",
-                        "started": time.time(),
-                    }
-                    save_state(state)
-                    post_thread(
-                        f"[working] #{issue['number']} {issue['title']}"
-                    )
-                    ok, tail = dispatch_hermes(issue)
-                    state["current"] = {
-                        **state["current"],
-                        "status": "awaiting-approval",
-                        "summary": (
-                        "completed" if ok else "failed, see session log"
-                        ),
-                    }
-                    save_state(state)
-                    post_thread(
-                        f"[needs approval] #{issue['number']} {issue['title']} — "
-                        "reply `approve #<number>` to close."
-                    )
-
-        if args.once:
+        message = tick()
+        if message:
+            print(message)
+        if args.once or args.interval <= 0:
             break
         time.sleep(args.interval)
     return 0
