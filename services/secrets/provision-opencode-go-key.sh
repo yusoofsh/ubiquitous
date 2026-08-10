@@ -220,7 +220,7 @@ if ! ssh -p 234 -o BatchMode=yes -o ConnectTimeout=8 yusoofs-lighthouse 'true' >
 fi
 tmp_json=$(mktemp)
 jq -n --arg key "$OPENCODE_GO_API_KEY" \
-  '{opencode-go: {type: "api_key", key: $key}}' > "$tmp_json"
+  '{"opencode-go": {type: "api_key", key: $key}}' > "$tmp_json"
 chmod 600 "$tmp_json"
 scp -P 234 -q "$tmp_json" yusoofs-lighthouse:/home/yusoofsh/.pi-auth-merge.json
 rm -f "$tmp_json"
