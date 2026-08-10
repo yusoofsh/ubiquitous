@@ -15,12 +15,15 @@ Delivers classified outbox events into Hermes for Telegram/Discord delivery.
 
 ## Secrets
 
-`~/.hermes/hermes_pull.env` (0600, outside git):
+Both values live in `~/.hermes/.env` (already 0600, outside git, shared with
+the Hermes gateway):
 
 ```
 OUTBOX_TOKEN=<bearer token from lighthouse ~/.hermes/outbox/token>
 HERMES_WEBHOOK_SECRET=<route secret>
 ```
+
+Environment variables override the file for testing.
 
 ## Hermes route
 

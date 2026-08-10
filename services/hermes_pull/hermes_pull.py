@@ -7,7 +7,8 @@ which delivers to Telegram/Discord with Hermes' own credentials. Acks the
 outbox event only after Hermes accepts the POST.
 
 Secrets: OUTBOX_TOKEN (bearer) and HERMES_WEBHOOK_SECRET, either as env vars
-or from ~/.hermes/hermes_pull.env (0600).
+or from ~/.hermes/.env (0600, shared with the Hermes gateway; the gateway
+ignores these two keys).
 
 T09 behavior: a verdict of draft-issue auto-creates a GitHub issue in
 yusoofsh/ubiquitous (personal-repo auto-create, no preview, per operator
@@ -33,7 +34,7 @@ HERMES_WEBHOOK_URL = os.environ.get(
 )
 AUTO_ISSUE_REPO = os.environ.get("AUTO_ISSUE_REPO", "yusoofsh/ubiquitous")
 AUTO_ISSUE_LABEL = os.environ.get("AUTO_ISSUE_LABEL", "inbound-classified")
-ENV_FILE = os.path.expanduser("~/.hermes/hermes_pull.env")
+ENV_FILE = os.path.expanduser("~/.hermes/.env")
 HEARTBEAT_FILE = os.path.expanduser("~/.hermes/hermes_pull.heartbeat")
 
 
@@ -46,7 +47,9 @@ def load_env() -> dict:
         for line in Path(ENV_FILE).read_text().splitlines():
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
+                key = k.strip()
+                if key in env:
+                    env[key] = v.strip()
     return env
 
 
