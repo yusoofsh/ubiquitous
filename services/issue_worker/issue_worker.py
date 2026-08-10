@@ -151,7 +151,14 @@ def tick() -> str:
         if pid:
             try:
                 os.kill(pid, 0)
-                pid_alive = True
+                # A zombie still answers kill(pid, 0) as alive; check the
+                # process state explicitly so finished dispatches advance.
+                ps = subprocess.run(
+                    ["ps", "-o", "state=", "-p", str(pid)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                state_char = ps.stdout.strip()
+                pid_alive = state_char and not state_char.startswith("Z")
             except OSError:
                 pid_alive = False
         if (elapsed > DISPATCH_GRACE_SECONDS and not pid_alive) or (

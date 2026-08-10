@@ -35,6 +35,7 @@ DIGESTED = {"advise", "investigate"}
 
 ROUTING = [
     ("dsgid/electgo", ("electgo",)),
+    ("dsgid/electgo", ("etools", "chatbot")),
     ("ydsf-alfalah/qurban-native", ("qurban",)),
     ("ydsf-alfalah/website", ("ydsf", "alfalah")),
     ("Nasari-Development/nadi-admin", ("nadi", "admin")),
@@ -127,7 +128,7 @@ def create_issue(event: dict, repo: str) -> str | None:
     first_line = ((event.get("text") or "").strip().splitlines() or [""])[0]
     title = first_line[:80] or f"{event.get('channel', 'inbound')} request"
     body = (
-        f"Auto-classified inbound request (draft-issue).\n\n"
+        f"Auto-classified inbound request ({verdict.get('outcome')}).\n\n"
         f"- channel: {event.get('channel')}\n"
         f"- source: {event.get('source_id')}\n"
         f"- sender: {event.get('sender') or 'unknown'}\n"
