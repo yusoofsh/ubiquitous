@@ -3,7 +3,12 @@
 
 Runs on yusoofs-lighthouse. Usage:
 
-    python3 send_reply.py <channel> <target>      # text on stdin
+    python3 send_reply.py <channel> <target> <source_id> <code>   # text on stdin
+
+<code> is the 6-char approval code from the agent-work post (first 6 hex
+chars of hmac-sha256(source_id, outbox token)). It is recomputed against
+~/.hermes/outbox/token before anything is sent; a mismatch exits 2 and
+sends nothing.
 
 Channels:
     wacli       target = WhatsApp chat JID ("628...@s.whatsapp.net")
@@ -14,12 +19,28 @@ This is the ONLY place replies leave the machine. It is invoked by the
 send-reply skill after the operator explicitly approves the exact text.
 """
 
+import hashlib
+import hmac
 import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 M365 = os.path.expanduser("~/.bun/bin/m365")
+TOKEN_FILE = os.path.expanduser("~/.hermes/outbox/token")
+
+
+def verify_code(source_id: str, code: str) -> bool:
+    """Recompute the approval code from the outbox token and compare."""
+    try:
+        secret = Path(TOKEN_FILE).read_text().strip()
+    except OSError:
+        return False
+    expected = hmac.new(
+        secret.encode(), source_id.encode(), hashlib.sha256
+    ).hexdigest()[:6]
+    return hmac.compare_digest(expected, code)
 
 
 def _run(cmd: list, timeout: int = 90) -> tuple[int, str]:
@@ -69,10 +90,13 @@ def send_mail(target: str, text: str) -> tuple[int, str]:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 5:
         print(__doc__)
         return 2
-    channel, target = sys.argv[1], sys.argv[2]
+    channel, target, source_id, code = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    if not verify_code(source_id, code):
+        print("approval code mismatch for this source id", file=sys.stderr)
+        return 2
     text = sys.stdin.read().strip()
     if not text:
         print("no reply text on stdin", file=sys.stderr)
