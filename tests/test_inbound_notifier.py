@@ -38,13 +38,14 @@ class WorkPromptTest(unittest.TestCase):
             "sender": "client@example.com",
             "text": "tolong cek invoice kami",
             "received_at": "2026-08-10T10:00:00Z",
+            "id": "h1",
         }
         prompt = nf.work_prompt(event)
         self.assertIn("client@example.com", prompt)
         self.assertIn("tolong cek invoice kami", prompt)
         self.assertIn("SAFETY BOUNDARY", prompt)
-        self.assertIn("draft reply", prompt)
-        self.assertIn("operator's", prompt)
+        self.assertIn("DRAFT REPLY", prompt)
+        self.assertIn("APPROVAL CHAT:", prompt)
 
     def test_prompt_injects_send_target_and_approval_code(self):
         event = {
@@ -56,8 +57,26 @@ class WorkPromptTest(unittest.TestCase):
         }
         prompt = nf.work_prompt(event, code="abc123")
         self.assertIn("Send target: 628123@s.whatsapp.net", prompt)
-        self.assertIn("APPROVAL CODE: abc123", prompt)
-        self.assertIn("evt-9", prompt)
+        self.assertIn("SEND CODE: abc123", prompt)
+
+
+class ReportParseTest(unittest.TestCase):
+    def test_report_field_and_draft(self):
+        report = (
+            "REPORT\nfound the issue\n"
+            "DRAFT REPLY\nBalasan untuk klien.\n"
+            "APPROVAL ASK\nTeman-teman, mohon approve request ini.\n"
+            "APPROVAL CHAT: 19:abc@thread.v2\n"
+        )
+        self.assertEqual(nf.report_field(report, "APPROVAL CHAT"),
+                         "19:abc@thread.v2")
+        self.assertEqual(nf.extract_section(report, "APPROVAL ASK"),
+                         "Teman-teman, mohon approve request ini.")
+        self.assertEqual(nf.extract_draft(report), "Balasan untuk klien.")
+
+    def test_report_field_missing(self):
+        self.assertIsNone(nf.report_field("nothing here", "APPROVAL CHAT"))
+        self.assertIsNone(nf.extract_draft("no draft section"))
 
 
 class ApprovalCodeTest(unittest.TestCase):
@@ -232,7 +251,7 @@ class QueueTest(unittest.TestCase):
         finally:
             nf._fire_job, nf.kill_job_session = orig_fire, orig_kill
         self.assertEqual([name for name, _ in fired], ["work-abc12345-r2"])
-        self.assertIn("APPROVAL CODE:", fired[0][1])
+        self.assertIn("SEND CODE:", fired[0][1])
         self.assertIn("628@s.whatsapp.net", fired[0][1])  # prompt rebuilt from stored event
         self.assertEqual(len(notes), 1)
         self.assertIn("auto-retrying (attempt 2/2)", notes[0])

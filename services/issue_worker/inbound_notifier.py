@@ -57,6 +57,8 @@ MAX_CONCURRENT_WORK = int(os.environ.get("MAX_CONCURRENT_WORK", "3"))
 WORK_STALL_SECONDS = int(os.environ.get("WORK_STALL_SECONDS", "1800"))
 MAX_WORK_ATTEMPTS = int(os.environ.get("MAX_WORK_ATTEMPTS", "2"))
 WORK_ISSUES = os.environ.get("WORK_ISSUES", "0")
+REPORTS_DIR = os.path.expanduser("~/.hermes/agent_work/reports")
+APPROVAL_TIMEOUT_SECONDS = 24 * 3600  # bump a pending team approval once/day
 
 # Keyword routing for WORK_ISSUES=1 GitHub issue creation (restored from
 # the pre-session notifier history).
@@ -124,7 +126,8 @@ def subject(event: dict) -> str:
     return f"{event.get('channel', 'inbound')}: {snippet}"
 
 
-def work_prompt(event: dict, code: str = "") -> str:
+def work_prompt(event: dict, code: str = "", job_name: str = "") -> str:
+    report_file = report_path(job_name or work_job_name(event))
     prompt = (
         "An inbound contact needs your help. Work it autonomously.\n\n"
         "WORKING DIRECTORY: consult ~/.hermes/projects-map.md first and "
@@ -139,13 +142,27 @@ def work_prompt(event: dict, code: str = "") -> str:
         f"Received: {event.get('received_at') or 'unknown'}\n\n"
         f"Contact message:\n{(event.get('text') or '')[:2000]}\n\n"
         "Investigate, plan, implement, and test as the request needs. "
-        "Finish with a short report: what you did, what you found, and a "
-        "draft reply to the contact (in their language). The report MUST "
-        "include the send target so the operator can approve sending: the "
-        "channel and the exact chat JID / Teams chat id / email address "
-        "this contact came from. Do NOT send any message to anyone, do NOT "
-        "push branches, open PRs, merge, close issues, or change "
-        "credentials. Sending the reply is the operator's call.\n\n"
+        "Finish with a short report: what you did, what you found, a draft "
+        "reply to the contact (in their language), and the approval "
+        "destination.\n\n"
+        "DECIDE the approval destination yourself: if this request belongs "
+        "to a project whose team works in an internal Teams chat (for "
+        "example ElectGo requests are handled by the 'Internal Electgo "
+        "Team' chat, id 19:f9973993fe0c48f1a11115847cb5eedd@thread.v2), "
+        "the approval is asked there and ANY team member may approve. "
+        "Otherwise the operator approves.\n\n"
+        "Write your report to the file: " + report_file + "\n"
+        "in this EXACT format:\n"
+        "REPORT\n<what you did and found>\n"
+        "DRAFT REPLY\n<the exact reply text for the contact>\n"
+        "APPROVAL ASK\n<the message to post in the approval chat, in the "
+        "team's language, asking them to approve or reject this draft>\n"
+        "APPROVAL CHAT: <the Teams chat id you decided, or the word "
+        "operator>\n"
+        "Then also print the same report in your reply so it reaches the "
+        "monitoring chat. Do NOT send any message to anyone, do NOT push "
+        "branches, open PRs, merge, close issues, or change credentials. "
+        "Sending the reply to the contact happens only after approval.\n\n"
         "SAFETY BOUNDARY (non-negotiable): you may run read-only diagnostics "
         "and edit local files in the checkout. Do NOT send any external "
         "messages (email, WhatsApp, Telegram, Discord, Slack), do NOT modify "
@@ -155,9 +172,8 @@ def work_prompt(event: dict, code: str = "") -> str:
     )
     if code:
         prompt += (
-            f"\n\nAPPROVAL CODE: {code}. Include this code AND the source id "
-            f"({event.get('source_id')}) in your report — the operator needs "
-            "both to approve sending."
+            f"\n\nSEND CODE: {code}. The sending mechanism requires it; "
+            "there is no need to print it."
         )
     return prompt
 
@@ -183,8 +199,176 @@ def send_target(event: dict) -> str:
 
 def work_job_name(event: dict, retry: int = 0) -> str:
     """Cron job name for an event: work-<event8>[-r<retry>]."""
-    base = f"work-{event['id'][:8]}"
+    base = f"work-{(event.get('id') or 'unknown')[:8]}"
     return base if retry == 0 else f"{base}-r{retry}"
+
+
+def report_path(job_name: str) -> str:
+    return str(Path(REPORTS_DIR) / f"{job_name}.txt")
+
+
+def report_field(report_text: str, label: str) -> str | None:
+    """Mechanical label extraction from an agent-written report. Transport,
+    not judgment: the agent decides the value, this only finds the line."""
+    if not report_text:
+        return None
+    for line in report_text.splitlines():
+        s = line.strip()
+        if s.upper().startswith(label + ":"):
+            value = s[len(label) + 1:].strip()
+            return value or None
+    return None
+
+
+_SECTION_LABELS = ("REPORT", "DRAFT REPLY", "APPROVAL ASK")
+
+
+def extract_section(report_text: str, label: str) -> str | None:
+    """Block label extractor: the text after a 'LABEL' line until the next
+    known label or field line."""
+    if not report_text:
+        return None
+    lines = report_text.splitlines()
+    out, collecting = [], False
+    for line in lines:
+        s = line.strip()
+        upper = s.upper()
+        if collecting:
+            if upper in _SECTION_LABELS or upper.startswith(("APPROVAL CHAT:", "SEND CODE:")):
+                break
+            out.append(line)
+        elif upper == label:
+            collecting = True
+    text = "\n".join(out).strip()
+    return text or None
+
+
+def extract_draft(report_text: str) -> str | None:
+    """The DRAFT REPLY section of a machine-formatted work report."""
+    return extract_section(report_text, "DRAFT REPLY")
+
+
+def ssh_lighthouse(command: str, input_text: str | None = None) -> tuple[int, str]:
+    """Run a command on the lighthouse with optional stdin text."""
+    try:
+        r = subprocess.run(
+            ["ssh", "-p", "234", "-o", "BatchMode=yes",
+             "-o", "ConnectTimeout=8", LIGHTHOUSE, command],
+            input=input_text, capture_output=True, text=True, timeout=40,
+        )
+        return r.returncode, r.stdout.strip()
+    except Exception as exc:
+        return 1, f"ssh error: {exc}"
+
+
+def post_teams(chat_id: str, text: str) -> str:
+    """Post into an internal Teams chat; returns the message id or ''."""
+    rc, out = ssh_lighthouse(
+        "python3 ~/.hermes/scripts/teams_post.py " + chat_id, text
+    )
+    return out if rc == 0 else ""
+
+
+def teams_recent(chat_id: str, top: int = 30) -> list:
+    rc, out = ssh_lighthouse(
+        f"python3 ~/.hermes/scripts/teams_recent.py {chat_id} --top {top}"
+    )
+    if rc != 0:
+        return []
+    try:
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def pi_verdict(messages: list, ask_id: str, request_summary: str) -> str:
+    """Ask the Pi agent whether any team member approved the request.
+    Judgment lives in the model; this only reads its JSON verdict."""
+    import re as _re
+    import shlex
+    lines = []
+    for m in messages:
+        lines.append(f"- id={m.get('id')} author={m.get('from')} "
+                     f"text={(m.get('content') or '')[:400]!r}")
+    prompt = (
+        "You read an internal team chat to detect an approval decision.\n"
+        "An approval request was posted with message id " + ask_id +
+        " about this client request: " + request_summary[:300] + "\n"
+        "Recent chat messages:\n" + "\n".join(lines) + "\n"
+        "Decide whether any team member clearly APPROVED or REJECTED this "
+        "specific request (not unrelated chatter). Reply ONLY with JSON: "
+        '{"verdict": "approve"|"reject"|"none", "reason": "one short sentence"}'
+    )
+    rc, out = ssh_lighthouse("pi -p " + shlex.quote(prompt))
+    if rc != 0:
+        return "none"
+    match = _re.search(r"\{.*\}", out, _re.S)
+    if not match:
+        return "none"
+    try:
+        verdict = json.loads(match.group(0)).get("verdict", "none")
+        return verdict if verdict in ("approve", "reject", "none") else "none"
+    except Exception:
+        return "none"
+
+
+def poll_team_approvals(token: str) -> list:
+    """For each request awaiting team approval: read the chat, ask the Pi
+    whether a member approved or rejected, and act on the verdict.
+    Returns the posts announcing decisions."""
+    state = load_json(WORK_JOBS_FILE, {"jobs": {}})
+    notes = []
+    for name, meta in list(state.get("jobs", {}).items()):
+        if not isinstance(meta, dict) or meta.get("state") != "awaiting-team-approval":
+            continue
+        appr = meta.get("approval") or {}
+        chat = appr.get("chat", "")
+        ask_id = appr.get("ask_id", "")
+        event = meta.get("event") or {}
+        if not chat or not ask_id:
+            del state["jobs"][name]
+            continue
+        messages = teams_recent(chat)
+        verdict = pi_verdict(messages, ask_id, subject(event))
+        if verdict == "approve":
+            rc, out = send_reply_via_ssh(
+                event.get("channel", ""),
+                send_target(event),
+                event.get("source_id") or "",
+                appr.get("code", ""),
+                appr.get("draft", ""),
+            )
+            if rc == 0:
+                result = (f"✅ Terkirim ke klien ({event.get('channel')}):\n"
+                          f"{appr.get('draft', '')}")
+                notes.append(f"[team approved] {subject(event)} — balasan terkirim")
+            else:
+                result = f"❌ Gagal mengirim: {out[-300:]}"
+                notes.append(f"[team approved] {subject(event)} — SEND FAILED: {out[-200:]}")
+            post_teams(chat, result)
+            del state["jobs"][name]
+        elif verdict == "reject":
+            post_teams(chat, "❌ Ditolak oleh tim — tidak ada aksi dikirim.")
+            notes.append(f"[team rejected] {subject(event)} — tidak ada aksi")
+            del state["jobs"][name]
+        else:
+            # Still waiting; bump once a day so the ask stays visible.
+            if time.time() - appr.get("asked_at", 0) > APPROVAL_TIMEOUT_SECONDS:
+                post_teams(chat, "⏰ Masih menunggu keputusan persetujuan "
+                                 "untuk request di atas.")
+                meta["approval"]["asked_at"] = time.time()
+    save_json(WORK_JOBS_FILE, state)
+    return notes
+
+
+def send_reply_via_ssh(channel: str, target: str, source_id: str,
+                       code: str, text: str) -> tuple[int, str]:
+    return ssh_lighthouse(
+        f"python3 ~/.hermes/scripts/send_reply.py {channel} {target} "
+        f"{source_id} {code}",
+        text,
+    )
 
 
 def start_post(event: dict) -> str:
@@ -309,7 +493,7 @@ def spawn_work_job(event: dict, code: str = "", retry: int = 0) -> str | None:
         # Already scheduled; make sure the registry tracks it.
         _register_job(name, cron[name].get("id") or "", retry, event)
         return name
-    job_id = _fire_job(name, work_prompt(event, code))
+    job_id = _fire_job(name, work_prompt(event, code, name))
     if not job_id:
         return None
     _register_job(name, job_id, retry, event)
@@ -428,8 +612,38 @@ def cleanup_finished_jobs(token: str = "") -> list:
                 ["hermes", "cron", "remove", job_name],
                 capture_output=True, text=True, timeout=30,
             )
+            # Team approval: if the agent's report names a Teams chat,
+            # post the ask there and start polling for any member's reply.
+            report = ""
+            try:
+                report = Path(report_path(job_name)).read_text(errors="replace")
+            except OSError:
+                pass
+            chat = report_field(report, "APPROVAL CHAT")
+            draft = extract_draft(report)
+            ask = extract_section(report, "APPROVAL ASK")
+            if chat and chat != "operator" and draft and ask:
+                ask_id = post_teams(chat, ask)
+                if ask_id:
+                    meta["state"] = "awaiting-team-approval"
+                    meta["approval"] = {
+                        "chat": chat,
+                        "ask_id": ask_id,
+                        "draft": draft,
+                        "code": approval_code(
+                            token, meta["event"].get("source_id") or ""
+                        ),
+                        "asked_at": time.time(),
+                    }
+                    notes.append(
+                        f"[team approval] {subject(meta['event'])} — "
+                        "menunggu persetujuan di Teams"
+                    )
+                    continue
             del state["jobs"][name]
             continue
+        if meta.get("state") == "awaiting-team-approval":
+            continue  # handled by poll_team_approvals
         if time.time() - meta.get("created_at", 0) <= WORK_STALL_SECONDS:
             continue  # still within the stall window
         attempts = int(meta.get("attempts", 0) or 0)
@@ -442,7 +656,7 @@ def cleanup_finished_jobs(token: str = "") -> list:
             else:
                 event = meta["event"]
                 code = approval_code(token, event.get("source_id") or "")
-                job_id = _fire_job(retry_name, work_prompt(event, code))
+                job_id = _fire_job(retry_name, work_prompt(event, code, retry_name))
             if job_id:
                 meta.update({
                     "job_id": job_id,
@@ -546,6 +760,7 @@ def create_issue(event: dict, repo: str) -> str | None:
 
 def tick() -> str:
     """One pass. Returns the thread message ("" = silent)."""
+    Path(REPORTS_DIR).mkdir(parents=True, exist_ok=True)
     env = load_env()
     token = env.get("OUTBOX_TOKEN", "")
     if not token:
@@ -592,7 +807,9 @@ def tick() -> str:
 
     # 4. Remove finished/stalled work jobs; stall-retry hung ones.
     posts.extend(cleanup_finished_jobs(token))
-    # 5. Service health alerts (wacli-sync flips to inactive).
+    # 5. Team approval polling (Pi judges the chat replies).
+    posts.extend(poll_team_approvals(token))
+    # 6. Service health alerts (wacli-sync flips to inactive).
     posts.extend(service_health_alerts())
     return "\n\n".join(posts)
 
