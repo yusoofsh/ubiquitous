@@ -127,11 +127,11 @@ def parse_approval_reply(text: str, issue_number: int) -> bool:
 
 
 def close_issue(number: int, comment: str) -> None:
-    state_now = json.loads(gh(
+    state_now = gh(
         "issue", "view", str(number), "--repo", REPO,
         "--json", "state",
         "--jq", ".state",
-    ))
+    ).strip()
     if state_now == "CLOSED":
         return
     gh("issue", "comment", str(number), "--repo", REPO, "--body", comment)
