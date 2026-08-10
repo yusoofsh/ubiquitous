@@ -28,6 +28,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -92,27 +93,42 @@ def work_prompt(event: dict) -> str:
     )
 
 
+def _discord_api(method: str, path: str, token: str,
+                 body: dict | None = None) -> dict | None:
+    """Discord REST via curl. urllib is blocked by Cloudflare (error 1010,
+    TLS fingerprint); curl passes. The token rides in a 0600 header file,
+    never in argv or stdout."""
+    tmp = Path(tempfile.gettempdir()) / f"dh-{os.getpid()}.hdr"
+    try:
+        tmp.write_text(f"Authorization: Bot {token}\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        cmd = ["curl", "-sS", "-X", method, "-H", f"@{tmp}"]
+        if body is not None:
+            cmd += ["-H", "Content-Type: application/json", "-d", json.dumps(body)]
+        cmd.append(f"{DISCORD_API}{path}")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            print(f"discord api ({method} {path}) failed: {r.stderr[:200]}",
+                  file=sys.stderr)
+            return None
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception as exc:
+        print(f"discord api error: {exc}", file=sys.stderr)
+        return None
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def mint_work_thread(token: str, channel_id: str, title: str) -> dict | None:
     """Create a public Discord thread for the work; returns the thread object."""
-    body = json.dumps({
+    return _discord_api("POST", f"/channels/{channel_id}/threads", token, {
         "name": (f"work: {title}")[:100],
         "type": 11,  # public thread
         "auto_archive_duration": 1440,
-    }).encode()
-    req = urllib.request.Request(
-        f"{DISCORD_API}/channels/{channel_id}/threads",
-        data=body, method="POST",
-        headers={
-            "Authorization": f"Bot {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return json.loads(resp.read().decode())
-    except Exception as exc:
-        print(f"thread mint failed: {exc}", file=sys.stderr)
-        return None
+    })
 
 
 def _set_job_toolsets(name: str) -> None:
