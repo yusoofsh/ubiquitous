@@ -10,7 +10,14 @@ it for delivery, using the Title [status] convention:
 Urgent, notify and needs-triage post immediately; advise items go to a
 digest file flushed at 09:00 and 17:00 WIB. draft-issue verdicts create a
 GitHub issue in the routed repository and add it to Project #1. Dead-letter
-counts post an alert when they increase. Printing nothing = silent tick.
+counts post an alert when they increase.
+
+Work-worthy outcomes (draft-issue, investigate, urgent, advise) also spawn a
+detached native agent run -- ``hermes chat -q -Q --safe-mode`` -- whose
+streaming output (reasoning, session id, final response) lands in
+~/.hermes/agent_work/<event>.out. Later ticks post finished runs to the
+thread; the session id lets the operator resume/steer with
+``hermes chat --resume <id>``. Printing nothing = silent tick.
 
 Secrets: OUTBOX_TOKEN from env or ~/.hermes/.env (0600, shared with the
 gateway; the gateway ignores this key).
@@ -47,6 +54,104 @@ ROUTING = [
 FALLBACK_REPO = "yusoofsh/ubiquitous"
 PROJECT_NUMBER = os.environ.get("PROJECT_NUMBER", "1")
 PROJECT_OWNER = os.environ.get("PROJECT_OWNER", "yusoofsh")
+WORK_DIR = os.path.expanduser("~/.hermes/agent_work")
+WORK_CHECKOUT = os.environ.get(
+    "WORKER_CHECKOUT", "/Users/yusoofsh/Developer/Playground/ubiquitous"
+)
+WORK_OUTCOMES = {"draft-issue", "investigate", "urgent", "advise"}
+WORK_STALE_SECONDS = 1800  # a run older than this with no session id is a failure
+HERMES_BIN = os.environ.get(
+    "HERMES_BIN",
+    "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
+    "/Users/yusoofsh/.hermes/hermes-agent/hermes",
+)
+
+
+def work_prompt(event: dict) -> str:
+    verdict = event.get("verdict") or {}
+    return (
+        "A classified inbound request needs work. Work on it end to end in the "
+        f"checkout {WORK_CHECKOUT}.\n\n"
+        f"Title: {subject(event)}\n"
+        f"Channel: {event.get('channel')}  "
+        f"Sender: {event.get('sender') or 'unknown'}\n"
+        f"Outcome: {verdict.get('outcome')} "
+        f"(confidence {verdict.get('confidence', 0):.2f})\n"
+        f"Reason: {verdict.get('reason') or ''}\n\n"
+        f"Request:\n{(event.get('text') or '')[:2000]}\n\n"
+        "Investigate, plan, implement, and test. Do NOT close any issue, push "
+        "branches, open PRs, or merge. Report a summary of what you found or "
+        "changed and how it was verified.\n\n"
+        "SAFETY BOUNDARY (non-negotiable): you may run read-only diagnostics "
+        "and edit local files in the checkout. Do NOT send any external "
+        "messages (email, WhatsApp, Telegram, Discord, Slack), do NOT modify "
+        "production systems, do NOT push branches, open PRs, or merge, and do "
+        "NOT change credentials. If the request requires any of those, stop "
+        "and report exactly that instead of doing it."
+    )
+
+
+def spawn_agent_work(event: dict) -> bool:
+    """Start a detached `hermes chat -q` run for a work-worthy event.
+
+    Output streams to ~/.hermes/agent_work/<event_id>.out (the reasoning box
+    and session id appear as the run progresses). Returns False when a file
+    already exists for this event (already spawned).
+    """
+    Path(WORK_DIR).mkdir(parents=True, exist_ok=True)
+    out = Path(WORK_DIR) / f"{event['id']}.out"
+    if out.exists():
+        return False
+    cmd = HERMES_BIN.split() + [
+        "chat", "-q", work_prompt(event),
+        "-Q", "--safe-mode", "--in", WORK_CHECKOUT,
+    ]
+    with open(out, "w") as f:
+        try:
+            subprocess.Popen(
+                cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except Exception as exc:
+            print(f"agent work spawn failed: {exc}", file=sys.stderr)
+            return False
+    return True
+
+
+def extract_work_result(path: Path) -> str:
+    """Session id + final response from a finished -q run."""
+    text = path.read_text(errors="replace")
+    marker = "session_id:"
+    if marker in text:
+        tail = text.split(marker, 1)[1]
+        lines = tail.splitlines()
+        sid = (lines[0] if lines else "").strip()
+        response = "\n".join(lines[1:]).strip()
+        return f"session {sid}\n{response}" if response else f"session {sid}"
+    return text.strip()[-1500:]
+
+
+def post_completed_work() -> list:
+    """Post finished agent runs and move them out of the work dir."""
+    posts = []
+    now = time.time()
+    for path in sorted(Path(WORK_DIR).glob("*.out")):
+        try:
+            age = now - path.stat().st_mtime
+        except OSError:
+            continue
+        text = path.read_text(errors="replace")
+        done = "session_id:" in text
+        stale = age > WORK_STALE_SECONDS
+        if not done and not stale:
+            continue
+        result = extract_work_result(path)
+        if not result:
+            path.unlink(missing_ok=True)
+            continue
+        suffix = ".done" if done else ".failed"
+        posts.append(f"[agent work] {path.stem}\n{result[:1800]}")
+        path.rename(path.with_suffix(suffix))
+    return posts
 
 
 def load_env() -> dict:
@@ -222,10 +327,19 @@ def tick() -> str:
                 posts.append(f"{subject(event)} [draft-issue] -> {url}")
             else:
                 posts.append(format_event(event, outcome))
+        # Native worker: work-worthy outcomes spawn a detached agent run;
+        # its result is posted by post_completed_work() on a later tick.
+        if outcome in WORK_OUTCOMES:
+            spawn_agent_work(event)
         # ack after formatting regardless of delivery path
         outbox_request(token, "POST", "/ack", {"id": event["id"]})
     if posts:
+        posts.extend(post_completed_work())
         out = "\n\n".join(posts)
+    else:
+        completed = post_completed_work()
+        if completed:
+            out = "\n\n".join(completed)
 
     # 2. Digest flush at 09:00 / 17:00 WIB.
     hour = now_wib_hour()
