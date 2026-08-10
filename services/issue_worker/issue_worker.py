@@ -40,6 +40,7 @@ DISPATCH_GRACE_SECONDS = 20  # wait after spawn before treating pid as dead
 STALE_WORKING_SECONDS = 7200  # 2h without a live pid => re-claim
 HERMES_BIN = os.environ.get(
     "HERMES_BIN",
+    "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
     "/Users/yusoofsh/.hermes/hermes-agent/hermes",
 )
 
@@ -93,8 +94,10 @@ def dispatch_hermes(issue: dict) -> int:
         "the issue yourself. When done, report a summary with what changed "
         "and how it was verified."
     )
-    cmd = [
-        HERMES_BIN, "-z", prompt,
+    # Run Hermes via the venv python so imports resolve, mirroring how the
+    # launchd gateway runs it (VIRTUAL_ENV + venv/bin on PATH).
+    cmd = HERMES_BIN.split() + [
+        "-z", prompt,
         "--in", CHECKOUT,
         "--safe-mode",
         "--no-restore-cwd",
