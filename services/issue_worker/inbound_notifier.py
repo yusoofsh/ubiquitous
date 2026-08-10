@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Inbound notifier: deliver classified outbox events to the thread (T08).
 
-Runs as a Hermes cron job (--no-agent --script --deliver telegram,discord).
+Runs as a Hermes cron job (--no-agent --script --deliver discord).
 Each tick drains one classified event from the lighthouse outbox and prints
 it for delivery, using the Title [status] convention:
 
   <subject> [urgent] / [notify] / [needs-triage] / [advise]
 
 Urgent, notify and needs-triage post immediately; advise items go to a
-digest file flushed at 09:00 and 17:00 WIB. Dead-letter counts post an
-alert when they increase. Printing nothing = silent tick.
+digest file flushed at 09:00 and 17:00 WIB. draft-issue verdicts create a
+GitHub issue in the routed repository and add it to Project #1. Dead-letter
+counts post an alert when they increase. Printing nothing = silent tick.
 
 Secrets: OUTBOX_TOKEN from env or ~/.hermes/.env (0600, shared with the
 gateway; the gateway ignores this key).
@@ -17,6 +18,7 @@ gateway; the gateway ignores this key).
 
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -30,6 +32,19 @@ STATE_FILE = os.path.expanduser("~/.hermes/thread_state.json")
 
 IMMEDIATE = {"urgent", "notify", "needs-triage"}
 DIGESTED = {"advise", "investigate"}
+
+ROUTING = [
+    ("dsgid/electgo", ("electgo",)),
+    ("ydsf-alfalah/qurban-native", ("qurban",)),
+    ("ydsf-alfalah/website", ("ydsf", "alfalah")),
+    ("Nasari-Development/nadi-admin", ("nadi", "admin")),
+    ("Nasari-Development/nadi-backend", ("nadi", "backend")),
+    ("Nasari-Development/nadi-new", ("nadi",)),
+    ("Nasari-Development/news-collab-coop", ("nasari", "collab", "coop")),
+]
+FALLBACK_REPO = "yusoofsh/ubiquitous"
+PROJECT_NUMBER = os.environ.get("PROJECT_NUMBER", "1")
+PROJECT_OWNER = os.environ.get("PROJECT_OWNER", "yusoofsh")
 
 
 def load_env() -> dict:
@@ -89,6 +104,71 @@ def format_event(event: dict, status: str) -> str:
     return line
 
 
+def route_repo(event: dict) -> str:
+    """Pick the repository from keywords in the subject and metadata."""
+    text = f"{event.get('text') or ''} {json.dumps(event.get('metadata') or {})}".lower()
+    for repo, keywords in ROUTING:
+        if any(k in text for k in keywords):
+            return repo
+    return FALLBACK_REPO
+
+
+def create_issue(event: dict, repo: str) -> str | None:
+    """Create the issue from a draft-issue verdict. Returns the URL or None."""
+    # Ensure the routing label exists in the target repo (idempotent).
+    subprocess.run(
+        ["gh", "label", "create", "inbound-classified",
+         "--repo", repo, "--color", "1D76DB",
+         "--description", "Auto-created from classified inbound request",
+         "--force"],
+        capture_output=True, text=True, timeout=60,
+    )
+    verdict = event.get("verdict") or {}
+    first_line = ((event.get("text") or "").strip().splitlines() or [""])[0]
+    title = first_line[:80] or f"{event.get('channel', 'inbound')} request"
+    body = (
+        f"Auto-classified inbound request (draft-issue).\n\n"
+        f"- channel: {event.get('channel')}\n"
+        f"- source: {event.get('source_id')}\n"
+        f"- sender: {event.get('sender') or 'unknown'}\n"
+        f"- received: {event.get('received_at') or 'unknown'}\n"
+        f"- classifier: {verdict.get('outcome')} "
+        f"(confidence {verdict.get('confidence', 0):.2f})\n"
+        f"- reason: {verdict.get('reason') or ''}\n\n"
+        f"## Request\n\n{(event.get('text') or '')[:2000]}\n"
+    )
+    cmd = [
+        "gh", "issue", "create",
+        "--repo", repo,
+        "--title", title,
+        "--body", body,
+        "--label", "inbound-classified",
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            print(f"issue create failed ({repo}): {r.stderr[:200]}", file=sys.stderr)
+            return None
+        return r.stdout.strip()
+    except Exception as exc:
+        print(f"issue create error: {exc}", file=sys.stderr)
+        return None
+
+
+def add_to_project(issue_url: str) -> None:
+    # GitHub can be briefly inconsistent right after issue creation; retry.
+    for attempt in range(3):
+        r = subprocess.run(
+            ["gh", "project", "item-add", PROJECT_NUMBER, "--owner", PROJECT_OWNER,
+             "--url", issue_url],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode == 0:
+            return
+        time.sleep(2 * (attempt + 1))
+    print(f"project add failed after retries: {r.stderr[:200]}", file=sys.stderr)
+
+
 def now_wib_hour() -> int:
     return int(time.strftime("%H", time.gmtime(time.time() + 7 * 3600)))
 
@@ -113,6 +193,14 @@ def tick() -> str:
             digest["items"].append(format_event(event, outcome))
             save_json(DIGEST_FILE, digest)
             out = ""  # silent; flushed at digest time
+        elif outcome == "draft-issue":
+            repo = route_repo(event)
+            url = create_issue(event, repo)
+            if url:
+                add_to_project(url)
+                out = (
+                    f"{subject(event)} [draft-issue] -> {url}"
+                )
         # ack after formatting regardless of delivery path
         outbox_request(token, "POST", "/ack", {"id": event["id"]})
 
