@@ -59,6 +59,28 @@ class GateTest(unittest.TestCase):
         })
         self.assertFalse(keep)
 
+    def test_drops_status_broadcast(self):
+        keep, _ = gate({
+            "channel": "wacli", "text": "some status text",
+            "metadata": {"chat": "status@broadcast"},
+        })
+        self.assertFalse(keep)
+
+    def test_drops_newsletter_chat(self):
+        keep, _ = gate({
+            "channel": "wacli", "text": "INFO LIBUR KAJIAN",
+            "metadata": {"chat": "120363305988561128@newsletter"},
+        })
+        self.assertFalse(keep)
+
+    def test_drops_self_authored_teams_by_display_name(self):
+        keep, _ = gate({
+            "channel": "m365-teams", "text": "di followup lagi ae mas",
+            "sender": "Yusoof Moh",
+            "metadata": {},
+        })
+        self.assertFalse(keep)
+
 
 if __name__ == "__main__":
     unittest.main()

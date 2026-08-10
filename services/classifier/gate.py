@@ -24,10 +24,14 @@ def gate(event: dict) -> tuple[bool, str]:
     # System/bot/self-sent signals.
     if "<systemEventMessage" in text or "systemEventMessage" in text:
         return False, "system-event"
-    if channel == "m365-teams" and sender == "yusoof.sh@dsg.id":
+    if channel == "m365-teams" and ("yusoof.sh@dsg.id" in sender or sender.startswith("Yusoof")):
         return False, "self-authored"
     if channel == "wacli" and chat.endswith("@g.us") and "@6281234578072" not in text:
         return False, "group-non-mention"
+    if chat == "status@broadcast":
+        return False, "status-broadcast"
+    if chat.endswith("@newsletter"):
+        return False, "newsletter-chat"
     if sender.lower().startswith(NO_REPLY_SENDERS):
         return False, "no-reply-sender"
 

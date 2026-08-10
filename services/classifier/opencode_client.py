@@ -17,10 +17,21 @@ SYSTEM_PROMPT = (
     "Classify the inbound message. Reply with ONLY a JSON object: "
     '{"outcome": one of ignore, notify, advise, investigate, draft-issue, urgent, needs-triage, '
     '"reason": one short sentence, "confidence": 0-1}. '
-    "ignore = noise/notification. notify = worth telling the operator. "
-    "advise = operator wants advice. investigate = needs read-only research. "
-    "draft-issue = actionable work for a repo. urgent = outage/time-sensitive. "
-    "needs-triage = cannot decide."
+    "ignore = noise/notification/automated message (OTP, newsletter, bill, status, schedule). "
+    "notify = operator should know, no deep work (status check, informational request). "
+    "advise = operator explicitly asks for advice or guidance. "
+    "investigate = root-cause research into a problem is needed (errors, failures, why questions). "
+    "draft-issue = concrete actionable task for a repo. "
+    "urgent = outage/time-sensitive. "
+    "needs-triage = cannot decide. "
+    "A request to check status is notify, not investigate. "
+    "An automated statement or receipt (AWS bill, subscription) is ignore. "
+    "An invoice or bill that requires a payment or review action is notify."
+)
+
+STRICT_JSON_INSTRUCTION = (
+    "Respond with ONLY a single valid JSON object and no other text, "
+    "no markdown, no explanation outside the JSON."
 )
 
 
@@ -40,15 +51,18 @@ def classify(text: str, metadata: dict | None = None, model: str | None = None) 
     meta = json.dumps(metadata or {})
     model_id = (model or DEFAULT_MODEL).split("/")[-1]  # strip opencode-go/ prefix
     last_error = "unknown"
-    for attempt in range(2):
+    for attempt in range(3):
+        system_prompt = SYSTEM_PROMPT + (
+            "\n" + STRICT_JSON_INSTRUCTION if attempt >= 1 else ""
+        )
         body = {
             "model": model_id,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Metadata: {meta}\nMessage: {text[:4000]}"},
             ],
             "temperature": 0,
-            "max_tokens": 600 if attempt else 200,
+            "max_tokens": 600,
         }
         req = urllib.request.Request(
             ENDPOINT,
@@ -61,7 +75,8 @@ def classify(text: str, metadata: dict | None = None, model: str | None = None) 
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = data["choices"][0]["message"].get("content") or ""
+            message = data["choices"][0]["message"]
+            content = message.get("content") or message.get("reasoning_content") or ""
             content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
             parsed = json.loads(content)
             outcome = parsed.get("outcome", "needs-triage")
