@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """Hermes issue worker: work inbound-classified issues to closure (goal).
 
-Runs as a Hermes cron job (--no-agent --script --deliver telegram). Each tick
-is one state-machine pass:
+Runs as a Hermes cron job (--no-agent --script --deliver telegram,discord).
+Each tick is one state-machine pass:
 
-1. working + dispatch PID dead -> move to awaiting-approval, read the dispatch
-   result file for the summary, print "[needs approval] ..." (cron delivers
-   stdout to the thread).
-2. awaiting-approval + "approve #N" comment -> close, print "[closed] ...".
-3. idle -> claim the oldest open inbound-classified issue, spawn the Hermes
-   dispatch detached (PID + result file), print "[working] ...".
+1. working + dispatch PID dead -> if the run died without a report, re-dispatch
+   (up to MAX_DISPATCH_ATTEMPTS) instead of pretending it finished; otherwise
+   move to awaiting-approval and print "[needs approval] ..." with the session
+   id so the operator can inspect the transcript.
+2. working + dispatch alive -> honor operator steering comments on the issue
+   ("stop #N" kills the dispatch; "steer #N: <instruction>" kills it and
+   re-dispatches with the instruction), and every HEARTBEAT_SECONDS print a
+   live progress line from the session transcript.
+3. awaiting-approval + "approve #N" comment -> close, print "[closed] ...".
+4. idle -> claim the oldest open inbound-classified issue, spawn the Hermes
+   dispatch detached (PID + result file + session id), print "[working] ...".
 
 Empty stdout = silent tick. The dispatch never blocks a tick: it runs
 detached with start_new_session, its PID is recorded in state, and its output
-goes to ~/.hermes/issue_worker/dispatch.out. Approval gates: Hermes runs with
---safe-mode; closure requires the operator's "approve #N" comment. Client-org
+goes to ~/.hermes/issue_worker/dispatch.{out,err}. Closure requires the
+operator's "approve #N" comment; the dispatch prompt carries an explicit
+safety boundary because -z oneshot mode auto-approves tool actions. Client-org
 repos are out of scope (ubiquitous only).
 """
 
@@ -22,9 +28,11 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO = os.environ.get("WORKER_REPO", "yusoofsh/ubiquitous")
@@ -36,8 +44,11 @@ CHECKOUT = os.environ.get(
 STATE_FILE = os.path.expanduser("~/.hermes/issue_worker_state.json")
 LOCK_FILE = os.path.expanduser("~/.hermes/issue_worker.lock")
 RESULT_DIR = os.path.expanduser("~/.hermes/issue_worker")
+STATE_DB = os.path.expanduser("~/.hermes/state.db")
 DISPATCH_GRACE_SECONDS = 20  # wait after spawn before treating pid as dead
 STALE_WORKING_SECONDS = 7200  # 2h without a live pid => re-claim
+HEARTBEAT_SECONDS = 600  # progress post cadence while working
+MAX_DISPATCH_ATTEMPTS = 3  # re-dispatch when a run dies without a report
 HERMES_BIN = os.environ.get(
     "HERMES_BIN",
     "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
@@ -84,16 +95,24 @@ def claim(issue: dict) -> None:
     )
 
 
-def dispatch_hermes(issue: dict) -> int:
+def dispatch_hermes(number: int, title: str, body: str, extra: str | None = None) -> int:
     """Spawn a detached Hermes agent session; returns its PID."""
     prompt = (
-        f"Work on GitHub issue #{issue['number']} in this checkout. "
-        f"Title: {issue['title']}\n\n"
-        f"Body: {issue['body'] or '(empty)'}\n\n"
+        f"Work on GitHub issue #{number} in this checkout. "
+        f"Title: {title}\n\n"
+        f"Body: {body or '(empty)'}\n\n"
         "Investigate, plan, implement, and test the request. Do NOT close "
         "the issue yourself. When done, report a summary with what changed "
-        "and how it was verified."
+        "and how it was verified.\n\n"
+        "SAFETY BOUNDARY (non-negotiable): you may run read-only diagnostics "
+        "and edit local files in this checkout. Do NOT send any external "
+        "messages (email, WhatsApp, Telegram, Discord, Slack), do NOT modify "
+        "production systems, do NOT push branches, open PRs, or merge, and do "
+        "NOT change credentials. If the issue requires any of those, stop and "
+        "report exactly that instead of doing it."
     )
+    if extra:
+        prompt += "\n\n" + extra
     # Run Hermes via the venv python so imports resolve, mirroring how the
     # launchd gateway runs it (VIRTUAL_ENV + venv/bin on PATH).
     cmd = HERMES_BIN.split() + [
@@ -121,12 +140,122 @@ def read_dispatch_result() -> str:
     return path.read_text(errors="replace")[-2000:]
 
 
+def read_dispatch_failed() -> bool:
+    """True when the dispatch wrote an error (oneshot writes failure notes
+    to stderr, which lands in dispatch.err)."""
+    path = Path(RESULT_DIR) / "dispatch.err"
+    return path.exists() and bool(path.read_text(errors="replace").strip())
+
+
 def parse_approval_reply(text: str, issue_number: int) -> bool:
     """True when the operator approved closing this issue."""
     t = text.strip().lower()
     return f"approve #{issue_number}" in t or (
         t == f"approve {issue_number}"
     )
+
+
+def parse_steer_reply(text: str, issue_number: int) -> tuple[str, str]:
+    """(action, payload) from an operator comment while the dispatch runs.
+    "stop #N" -> ("stop", ""); "steer #N: <instruction>" -> ("steer", ...).
+    Anything else -> ("", "")."""
+    t = text.strip()
+    low = t.lower()
+    if re.match(rf"^(steer|redirect)\s+#?{issue_number}\b", low):
+        payload = re.sub(
+            rf"^(steer|redirect)\s+#?{issue_number}\s*:?\s*", "", t,
+            flags=re.IGNORECASE,
+        ).strip()
+        return ("steer", payload) if payload else ("", "")
+    if low in (f"stop #{issue_number}", f"stop {issue_number}",
+               f"abort #{issue_number}", f"abort {issue_number}"):
+        return ("stop", "")
+    return ("", "")
+
+
+def _pid_alive(pid) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        # A zombie still answers kill(pid, 0) as alive; check the process
+        # state explicitly so finished dispatches advance.
+        ps = subprocess.run(
+            ["ps", "-o", "state=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=10,
+        )
+        state_char = ps.stdout.strip()
+        return bool(state_char) and not state_char.startswith("Z")
+    except OSError:
+        return False
+
+
+def _terminate_pid(pid) -> None:
+    if not pid:
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        return
+    try:
+        time.sleep(2)
+        if _pid_alive(pid):
+            os.kill(pid, 9)
+    except OSError:
+        pass
+
+
+def find_session_id(issue_number: int) -> str | None:
+    """Locate the newest hermes session whose prompt names this issue."""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(STATE_DB, timeout=5)
+        row = conn.execute(
+            "SELECT session_id FROM messages WHERE content LIKE ? "
+            "ORDER BY rowid DESC LIMIT 1",
+            (f"%issue #{issue_number}%",),
+        ).fetchone()
+        conn.close()
+        return row[0] if row else None
+    except Exception:
+        return None
+
+
+def session_progress(session_id: str) -> tuple[int, str]:
+    """(message count, last assistant line) from the session transcript."""
+    if not session_id:
+        return 0, ""
+    try:
+        import sqlite3
+        conn = sqlite3.connect(STATE_DB, timeout=5)
+        count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE session_id=?",
+            (session_id,),
+        ).fetchone()[0]
+        row = conn.execute(
+            "SELECT content FROM messages WHERE session_id=? "
+            "AND role='assistant' AND content IS NOT NULL AND content != '' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        conn.close()
+        lines = (row[0] if row else "").strip().splitlines()
+        snippet = (lines[0] if lines else "")[:120]
+        return count, snippet
+    except Exception:
+        return 0, ""
+
+
+def issue_comments(number: int) -> list[dict]:
+    try:
+        out = gh(
+            "issue", "view", str(number), "--repo", REPO,
+            "--json", "comments",
+            "--jq", "[.comments[] | {body, createdAt}]",
+        )
+        return json.loads(out) if out.strip() else []
+    except Exception:
+        return []
 
 
 def close_issue(number: int, comment: str) -> None:
@@ -141,6 +270,40 @@ def close_issue(number: int, comment: str) -> None:
     gh("issue", "close", str(number), "--repo", REPO, "--reason", "completed")
 
 
+def _comment_time(comment: dict) -> float:
+    try:
+        return datetime.fromisoformat(
+            (comment.get("createdAt") or "").replace("Z", "+00:00")
+        ).timestamp()
+    except Exception:
+        return 0.0
+
+
+def re_dispatch(current: dict, state: dict, note: str) -> None:
+    """Kill nothing (caller already did), spawn a fresh dispatch for the
+    issue, and reset the working fields."""
+    prev_sid = current.get("session_id") or find_session_id(current["number"])
+    extra = (
+        f"NOTE: a previous dispatch (session {prev_sid}) died mid-work "
+        "without a report. Continue from scratch; do not repeat steps that "
+        "are already reflected on the issue."
+        if prev_sid else
+        "NOTE: a previous dispatch died mid-work without a report. "
+        "Continue from scratch."
+    )
+    new_pid = dispatch_hermes(
+        current["number"], current.get("title", ""), current.get("body", ""),
+        extra=extra,
+    )
+    current["dispatch_pid"] = new_pid
+    current["started"] = time.time()
+    current["attempts"] = int(current.get("attempts", 1)) + 1
+    current["session_id"] = None
+    current["last_heartbeat_at"] = time.time()
+    current["status"] = "working"
+    save_state(state)
+
+
 def tick() -> str:
     """One state-machine pass. Returns the thread message ("" = silent)."""
     state = load_state()
@@ -150,30 +313,87 @@ def tick() -> str:
     if current and current.get("status") == "working":
         pid = current.get("dispatch_pid")
         elapsed = time.time() - current.get("started", time.time())
-        pid_alive = False
-        if pid:
-            try:
-                os.kill(pid, 0)
-                # A zombie still answers kill(pid, 0) as alive; check the
-                # process state explicitly so finished dispatches advance.
-                ps = subprocess.run(
-                    ["ps", "-o", "state=", "-p", str(pid)],
-                    capture_output=True, text=True, timeout=10,
+        pid_alive = _pid_alive(pid)
+
+        # Operator steering while the dispatch is running.
+        if pid_alive:
+            for comment in issue_comments(current["number"]):
+                if _comment_time(comment) < current.get("started", 0):
+                    continue
+                action, payload = parse_steer_reply(
+                    comment.get("body", ""), current["number"]
                 )
-                state_char = ps.stdout.strip()
-                pid_alive = state_char and not state_char.startswith("Z")
-            except OSError:
-                pid_alive = False
-        if (elapsed > DISPATCH_GRACE_SECONDS and not pid_alive) or (
-            elapsed > STALE_WORKING_SECONDS
-        ):
-            current["status"] = "awaiting-approval"
-            current["summary"] = read_dispatch_result()[:300] or "completed"
+                if action == "stop":
+                    _terminate_pid(pid)
+                    current["status"] = "stopped"
+                    current["summary"] = "stopped by operator"
+                    state["history"].append(current)
+                    state["current"] = None
+                    save_state(state)
+                    return (f"#{current['number']} {current['title']} "
+                            "[stopped] — operator stop")
+                if action == "steer" and payload:
+                    _terminate_pid(pid)
+                    new_pid = dispatch_hermes(
+                        current["number"], current.get("title", ""),
+                        current.get("body", ""),
+                        extra=f"USER STEERING: {payload}",
+                    )
+                    current["dispatch_pid"] = new_pid
+                    current["started"] = time.time()
+                    current["attempts"] = int(current.get("attempts", 1)) + 1
+                    current["session_id"] = None
+                    current["last_heartbeat_at"] = time.time()
+                    save_state(state)
+                    return (f"#{current['number']} {current['title']} "
+                            f"[re-steered] — {payload[:120]}")
+
+        # Live progress heartbeat.
+        if pid_alive and elapsed - (current.get("last_heartbeat_at") or 0) >= HEARTBEAT_SECONDS:
+            sid = current.get("session_id") or find_session_id(current["number"])
+            count, snippet = session_progress(sid) if sid else (0, "")
+            current["session_id"] = sid
+            current["last_heartbeat_at"] = time.time()
             save_state(state)
-            out = (
-                f"#{current['number']} {current['title']} [needs approval] — "
-                "reply `approve #<number>` on the issue to close."
-            )
+            minutes = int(elapsed // 60)
+            line = (f"#{current['number']} {current['title']} [working] — "
+                    f"{minutes}m · {count} steps")
+            if snippet:
+                line += f" · last: {snippet}"
+            if sid:
+                line += f" · session {sid}"
+            out += line
+
+        stale = elapsed > STALE_WORKING_SECONDS
+        if (elapsed > DISPATCH_GRACE_SECONDS and not pid_alive) or stale:
+            if stale:
+                _terminate_pid(pid)
+            result = read_dispatch_result()
+            failed = read_dispatch_failed()
+            attempts = int(current.get("attempts", 1))
+            if not result or failed:
+                if attempts < MAX_DISPATCH_ATTEMPTS and not stale:
+                    re_dispatch(current, state, note="no report")
+                    out += (f"#{current['number']} {current['title']} [working] — "
+                            f"dispatch {attempts + 1}/{MAX_DISPATCH_ATTEMPTS} "
+                            "(previous run died without a report)")
+                    return out
+                current["no_report"] = True
+            current["status"] = "awaiting-approval"
+            current["summary"] = result[:300] if result else "completed"
+            sid = current.get("session_id") or ""
+            save_state(state)
+            line = (f"#{current['number']} {current['title']} [needs approval] — "
+                    "reply `approve #<number>` on the issue to close.")
+            if current.get("no_report"):
+                line += (f" Run produced no report after "
+                         f"{attempts} attempt(s); inspect the session "
+                         f"transcript before approving.")
+            elif sid:
+                line += (f" Session {sid} (transcript: sqlite3 "
+                         f"~/.hermes/state.db \"select role, substr(content,"
+                         f"1,200) from messages where session_id='{sid}'\").")
+            out += line
 
     if current and current.get("status") == "awaiting-approval":
         comments = gh(
@@ -200,13 +420,25 @@ def tick() -> str:
         if issues:
             issue = issues[0]
             claim(issue)
-            pid = dispatch_hermes(issue)
+            pid = dispatch_hermes(
+                issue["number"], issue["title"], issue.get("body") or ""
+            )
+            session_id = None
+            for _ in range(10):
+                session_id = find_session_id(issue["number"])
+                if session_id:
+                    break
+                time.sleep(0.5)
             state["current"] = {
                 "number": issue["number"],
                 "title": issue["title"],
+                "body": issue.get("body") or "",
                 "status": "working",
                 "started": time.time(),
                 "dispatch_pid": pid,
+                "session_id": session_id,
+                "attempts": 1,
+                "last_heartbeat_at": time.time(),
             }
             save_state(state)
             out = f"#{issue['number']} {issue['title']} [working]"

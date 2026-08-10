@@ -168,7 +168,7 @@ def create_issue(event: dict, repo: str) -> str | None:
         return None
 
 
-def add_to_project(issue_url: str) -> None:
+def add_to_project(issue_url: str) -> bool:
     # GitHub can be briefly inconsistent right after issue creation; retry.
     for attempt in range(3):
         r = subprocess.run(
@@ -177,9 +177,10 @@ def add_to_project(issue_url: str) -> None:
             capture_output=True, text=True, timeout=60,
         )
         if r.returncode == 0:
-            return
+            return True
         time.sleep(2 * (attempt + 1))
     print(f"project add failed after retries: {r.stderr[:200]}", file=sys.stderr)
+    return False
 
 
 def now_wib_hour() -> int:
@@ -213,7 +214,11 @@ def tick() -> str:
             repo = route_repo(event)
             url = create_issue(event, repo)
             if url:
-                add_to_project(url)
+                if not add_to_project(url):
+                    # Self-heal: remember it and retry on later ticks.
+                    state = load_json(STATE_FILE, {"dead": -1})
+                    state.setdefault("pending_project", []).append(url)
+                    save_json(STATE_FILE, state)
                 posts.append(f"{subject(event)} [draft-issue] -> {url}")
             else:
                 posts.append(format_event(event, outcome))
@@ -232,8 +237,18 @@ def tick() -> str:
         digest = {"items": [], "flushed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7 * 3600))}
         save_json(DIGEST_FILE, digest)
 
-    # 3. Dead-letter alert when the count increases.
+    # 3. Project self-heal: retry pending project adds from earlier ticks.
     state = load_json(STATE_FILE, {"dead": -1})
+    pending = state.get("pending_project", [])
+    if pending:
+        kept = []
+        for url in pending:
+            if not add_to_project(url):
+                kept.append(url)
+        state["pending_project"] = kept
+        save_json(STATE_FILE, state)
+
+    # 4. Dead-letter alert when the count increases.
     code, health = outbox_request(token, "GET", "/healthz")
     if code == 200 and health:
         dead = health.get("dead-lettered", 0)
