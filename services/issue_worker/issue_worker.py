@@ -31,7 +31,6 @@ CHECKOUT = os.environ.get(
 THREAD_TARGET = os.environ.get("THREAD_TARGET", "telegram")
 STATE_FILE = os.path.expanduser("~/.hermes/issue_worker_state.json")
 LOCK_FILE = os.path.expanduser("~/.hermes/issue_worker.lock")
-STALE_WORKING_SECONDS = 7200  # 2h without progress => re-dispatch
 
 
 def load_state() -> dict:
@@ -138,6 +137,19 @@ def main() -> int:
         return 0
 
     state = load_state()
+    # Holding the lock means no other worker is alive. Any "working" state
+    # left behind was written by a dead instance (dispatch runs inline under
+    # the lock), so it is stale by definition: release it for re-claiming.
+    current = state.get("current")
+    if current and current.get("status") == "working":
+        print(
+            f"recovering stale working state for #{current['number']} "
+            "(previous worker died mid-dispatch); re-claiming",
+            file=sys.stderr,
+        )
+        state["current"] = None
+        save_state(state)
+
     while True:
         current = state.get("current")
         if current and current.get("status") == "awaiting-approval":
@@ -158,20 +170,6 @@ def main() -> int:
                     "approved via issue comment"
                 )
                 state["history"].append(current)
-                state["current"] = None
-                save_state(state)
-
-        if current and current.get("status") == "working":
-            # A previous instance may have died mid-dispatch. If the claim
-            # went stale, release it back to the queue by clearing state so
-            # this instance re-claims (and re-dispatches) the issue.
-            elapsed = time.time() - current.get("started", time.time())
-            if elapsed > STALE_WORKING_SECONDS:
-                print(
-                    f"stale working state for #{current['number']} "
-                    f"({elapsed:.0f}s); re-claiming",
-                    file=sys.stderr,
-                )
                 state["current"] = None
                 save_state(state)
 
