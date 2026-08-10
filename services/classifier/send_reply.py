@@ -14,6 +14,7 @@ Channels:
     wacli       target = WhatsApp chat JID ("628...@s.whatsapp.net")
     m365-teams  target = Teams chat id ("19:...@thread.v2")
     m365-mail   target = recipient email address
+    himalaya    target = recipient email address (iCloud account SMTP)
 
 This is the ONLY place replies leave the machine. It is invoked by the
 send-reply skill after the operator explicitly approves the exact text.
@@ -89,6 +90,45 @@ def send_mail(target: str, text: str) -> tuple[int, str]:
     )
 
 
+def _icloud_sender() -> str:
+    """The From address for the himalaya icloud account."""
+    cfg = os.path.expanduser("~/.config/himalaya/config.toml")
+    try:
+        with open(cfg) as f:
+            lines = f.read().splitlines()
+        in_icloud = False
+        for line in lines:
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_icloud = s.lower() == "[accounts.icloud]"
+                continue
+            if in_icloud and s.lower().startswith("email"):
+                return s.split("=", 1)[1].strip().strip("\"'")
+    except OSError:
+        pass
+    return ""
+
+
+def send_icloud_mail(target: str, text: str) -> tuple[int, str]:
+    lines = text.splitlines()
+    subject = lines[0][:100] if lines else "Re: your message"
+    body = "\n".join(lines[1:]) if len(lines) > 1 else text
+    sender = _icloud_sender()
+    if not sender:
+        return 1, "error: icloud sender address not found in himalaya config"
+    raw = (
+        f"From: {sender}\n"
+        f"To: {target}\n"
+        f"Subject: {subject}\n"
+        "Content-Type: text/plain; charset=utf-8\n\n"
+        f"{body}\n"
+    )
+    return _run(
+        ["himalaya", "message", "send", "--account", "icloud", raw],
+        timeout=90,
+    )
+
+
 def main() -> int:
     if len(sys.argv) != 5:
         print(__doc__)
@@ -105,6 +145,7 @@ def main() -> int:
         "wacli": send_wacli,
         "m365-teams": send_teams,
         "m365-mail": send_mail,
+        "himalaya": send_icloud_mail,
     }
     handler = handlers.get(channel)
     if handler is None:

@@ -51,6 +51,7 @@ WORK_CHECKOUT = os.environ.get(
 WORK_TOOLSETS = "terminal,file,skills,session_search,memory,context_engine,delegation,browser"
 MAX_PER_TICK = int(os.environ.get("NOTIFIER_MAX_PER_TICK", "5"))
 JOB_STALE_SECONDS = 7200  # a work job older than this without finishing is stalled
+LIGHTHOUSE = os.environ.get("LIGHTHOUSE_SSH", "yusoofs-lighthouse")
 QUEUE_FILE = os.path.expanduser("~/.hermes/agent_work/queue.json")
 MAX_CONCURRENT_WORK = int(os.environ.get("MAX_CONCURRENT_WORK", "3"))
 WORK_STALL_SECONDS = int(os.environ.get("WORK_STALL_SECONDS", "1800"))
@@ -479,6 +480,31 @@ def route_repo(event: dict) -> str:
     return FALLBACK_REPO
 
 
+def service_health_alerts() -> list:
+    """Alert when the WhatsApp link (wacli-sync) flips to inactive.
+    It has silently died twice; the alert fires on the state change."""
+    state = load_json(STATE_FILE, {"dead": -1})
+    try:
+        r = subprocess.run(
+            ["ssh", "-p", "234", "-o", "BatchMode=yes",
+             "-o", "ConnectTimeout=8", LIGHTHOUSE,
+             "XDG_RUNTIME_DIR=/run/user/$(id -u) "
+             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus "
+             "systemctl --user is-active wacli-sync"],
+            capture_output=True, text=True, timeout=25,
+        )
+        active = r.stdout.strip() == "active"
+    except Exception:
+        return []  # ssh hiccup: stay silent, retry next tick
+    prev = state.get("wacli_sync_active")
+    state["wacli_sync_active"] = active
+    save_json(STATE_FILE, state)
+    if prev is True and not active:
+        return ["[alert] wacli-sync INACTIVE — WhatsApp link down on "
+                "yusoofs-lighthouse"]
+    return []
+
+
 def create_issue(event: dict, repo: str) -> str | None:
     """Create a GitHub issue for the classified event. Returns the URL or
     None. Used when WORK_ISSUES=1."""
@@ -566,6 +592,8 @@ def tick() -> str:
 
     # 4. Remove finished/stalled work jobs; stall-retry hung ones.
     posts.extend(cleanup_finished_jobs(token))
+    # 5. Service health alerts (wacli-sync flips to inactive).
+    posts.extend(service_health_alerts())
     return "\n\n".join(posts)
 
 
