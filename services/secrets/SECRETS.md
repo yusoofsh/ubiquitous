@@ -8,7 +8,7 @@ git.
 |---|---|---|---|---|
 | Outbox bearer token | lighthouse | `~/.hermes/outbox/token` | outbox first run (auto) | delete file, restart outbox, update producers |
 | Outbox Fernet key | lighthouse | `~/.hermes/outbox/key` | outbox first run (auto) | delete file, restart outbox (re-encrypt or drain first) |
-| opencode-go API key | lighthouse | `~/.hermes/opencode-go.env` (`OPENCODE_API_KEY`) | wizard `provision-opencode-go-key.sh` | re-run the wizard |
+| opencode-go API key | lighthouse | `~/.pi/agent/auth.json` (`opencode-go` provider entry; Pi also accepts `OPENCODE_API_KEY`) | wizard `provision-opencode-go-key.sh` | re-run the wizard |
 | wacli webhook secret | lighthouse | inline in `~/.config/systemd/user/wacli-sync.service` | wacli setup | regenerate, update unit, restart service |
 | m365 token | lighthouse | `~/.hermes/m365_poller.env` | m365 CLI auth | `m365 login` again |
 | Telegram chat id | MacBook | `~/.hermes/config.yaml` | Hermes setup | edit config |
@@ -20,8 +20,11 @@ bash services/secrets/provision-opencode-go-key.sh
 ```
 
 Run from a MacBook checkout. Opens the Zen console, captures the key (hidden),
-writes it to `~/.hermes/opencode-go.env` on lighthouse with mode 0600, and
-verifies it with one call to the Go model list endpoint.
+merges it into `~/.pi/agent/auth.json` on lighthouse as the `opencode-go`
+provider entry (Pi's documented auth contract; existing providers are
+preserved, file mode 0600), and verifies it with one call to the Go model list
+endpoint. Pi also accepts the key as the `OPENCODE_API_KEY` environment
+variable.
 
 ## Guards
 
