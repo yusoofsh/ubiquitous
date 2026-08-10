@@ -125,8 +125,9 @@ def _set_job_toolsets(name: str) -> None:
     the scheduler or send platform messages."""
     try:
         data = json.loads(Path(JOBS_JSON).read_text())
-        jobs = data.get("jobs", {})
-        for job in jobs.values():
+        raw = data.get("jobs", [])
+        jobs = raw.values() if isinstance(raw, dict) else raw
+        for job in jobs:
             if isinstance(job, dict) and job.get("name") == name:
                 job["enabled_toolsets"] = WORK_TOOLSETS.split(",")
         Path(JOBS_JSON).write_text(json.dumps(data, indent=1))
@@ -141,7 +142,9 @@ def spawn_work_job(event: dict) -> str | None:
     name = f"work-{event['id'][:8]}"
     try:
         data = json.loads(Path(JOBS_JSON).read_text())
-        for job in data.get("jobs", {}).values():
+        raw = data.get("jobs", [])
+        jobs = raw.values() if isinstance(raw, dict) else raw
+        for job in jobs:
             if isinstance(job, dict) and job.get("name") == name:
                 return name  # already scheduled
     except Exception:
@@ -154,9 +157,14 @@ def spawn_work_job(event: dict) -> str | None:
     if r.returncode != 0:
         print(f"work job create failed: {r.stderr[:200]}", file=sys.stderr)
         return None
+    job_id = ""
+    for line in r.stdout.splitlines():
+        if line.lower().startswith("created job:"):
+            job_id = line.split(":", 1)[1].strip()
+            break
     _set_job_toolsets(name)
     state = load_json(WORK_JOBS_FILE, {"jobs": {}})
-    state["jobs"][name] = {"created_at": time.time()}
+    state["jobs"][name] = {"job_id": job_id, "created_at": time.time()}
     save_json(WORK_JOBS_FILE, state)
     return name
 
@@ -166,12 +174,18 @@ def cleanup_finished_jobs() -> list:
     state = load_json(WORK_JOBS_FILE, {"jobs": {}})
     notes = []
     for name, meta in list(state.get("jobs", {}).items()):
-        r = subprocess.run(
-            ["hermes", "cron", "runs", name],
-            capture_output=True, text=True, timeout=30,
-        )
-        out = (r.stdout + r.stderr).lower()
-        done = any(word in out for word in ("succeeded", "completed", "failed"))
+        # A job is finished when the scheduler recorded last_run_at.
+        done = False
+        try:
+            data = json.loads(Path(JOBS_JSON).read_text())
+            raw = data.get("jobs", [])
+            jobs = raw.values() if isinstance(raw, dict) else raw
+            for job in jobs:
+                if isinstance(job, dict) and job.get("name") == name:
+                    done = bool(job.get("last_run_at"))
+                    break
+        except Exception:
+            pass
         stale = time.time() - meta.get("created_at", 0) > JOB_STALE_SECONDS
         if not done and not stale:
             continue
