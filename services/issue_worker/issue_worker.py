@@ -39,7 +39,7 @@ REPO = os.environ.get("WORKER_REPO", "yusoofsh/ubiquitous")
 LABEL = os.environ.get("WORKER_LABEL", "inbound-classified")
 IN_PROGRESS_LABEL = "in-progress"
 CHECKOUT = os.environ.get(
-    "WORKER_CHECKOUT", os.path.expanduser("/Users/yusoofsh/ubiquitous")
+    "WORKER_CHECKOUT", os.path.expanduser("/Users/yusoofsh/Developer/Playground/ubiquitous")
 )
 STATE_FILE = os.path.expanduser("~/.hermes/issue_worker_state.json")
 LOCK_FILE = os.path.expanduser("~/.hermes/issue_worker.lock")
