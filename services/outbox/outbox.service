@@ -1,0 +1,11 @@
+[Unit]
+Description=Hermes durable outbox (inbound pipeline)
+After=network-online.target
+
+[Service]
+ExecStart=/home/yusoofsh/.hermes/outbox/venv/bin/python /home/yusoofsh/.hermes/scripts/outbox.py --host 100.100.100.101 --port 8646
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
