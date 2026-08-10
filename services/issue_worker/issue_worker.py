@@ -14,6 +14,7 @@ out of scope (ubiquitous only).
 """
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -29,6 +30,8 @@ CHECKOUT = os.environ.get(
 )
 THREAD_TARGET = os.environ.get("THREAD_TARGET", "telegram")
 STATE_FILE = os.path.expanduser("~/.hermes/issue_worker_state.json")
+LOCK_FILE = os.path.expanduser("~/.hermes/issue_worker.lock")
+STALE_WORKING_SECONDS = 7200  # 2h without progress => re-dispatch
 
 
 def load_state() -> dict:
@@ -126,6 +129,14 @@ def main() -> int:
     parser.add_argument("--interval", type=float, default=120.0)
     args = parser.parse_args()
 
+    # Single instance: refuse to start when another worker holds the lock.
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("another worker instance is running; exiting", file=sys.stderr)
+        return 0
+
     state = load_state()
     while True:
         current = state.get("current")
@@ -150,6 +161,20 @@ def main() -> int:
                 state["current"] = None
                 save_state(state)
 
+        if current and current.get("status") == "working":
+            # A previous instance may have died mid-dispatch. If the claim
+            # went stale, release it back to the queue by clearing state so
+            # this instance re-claims (and re-dispatches) the issue.
+            elapsed = time.time() - current.get("started", time.time())
+            if elapsed > STALE_WORKING_SECONDS:
+                print(
+                    f"stale working state for #{current['number']} "
+                    f"({elapsed:.0f}s); re-claiming",
+                    file=sys.stderr,
+                )
+                state["current"] = None
+                save_state(state)
+
         if not state.get("current"):
             issues = open_issues()
             if issues:
@@ -169,10 +194,13 @@ def main() -> int:
                         f"[working] #{issue['number']} {issue['title']}"
                     )
                     ok, tail = dispatch_hermes(issue)
-                    state["current"]["status"] = "awaiting-approval"
-                    state["current"]["summary"] = (
+                    state["current"] = {
+                        **state["current"],
+                        "status": "awaiting-approval",
+                        "summary": (
                         "completed" if ok else "failed, see session log"
-                    )
+                        ),
+                    }
                     save_state(state)
                     post_thread(
                         f"[needs approval] #{issue['number']} {issue['title']} — "
