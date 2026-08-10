@@ -10,19 +10,35 @@ return to the queue on lease expiry. Pause/stop are flag files.
 import argparse
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-from gate import gate
-from opencode_client import classify
+from gate import forced_outcome, gate
 
 OUTBOX_URL = os.environ.get("OUTBOX_URL", "http://100.100.100.101:8646")
 PAUSE_FILE = os.path.expanduser("~/.hermes/classifier.pause")
 STOP_FILE = os.path.expanduser("~/.hermes/classifier.stop")
 AUDIT_DIR = os.path.expanduser("~/.hermes/classifier_audit")
+PI_BIN = os.environ.get("PI_BIN", "pi")
+PI_PROMPT = (
+    "Classify the inbound message below. Reply with ONLY a JSON object: "
+    '{"outcome": one of ignore, notify, advise, investigate, draft-issue, urgent, needs-triage, '
+    '"reason": one short sentence, "confidence": 0-1}. '
+    "ignore = noise/notification/automated message. "
+    "notify = operator should know, no deep work. "
+    "advise = operator explicitly asks for advice. "
+    "investigate = root-cause research into a problem (errors, failures). "
+    "draft-issue = concrete actionable task for a repo. "
+    "urgent = outage/time-sensitive. "
+    "needs-triage = cannot decide. "
+    "A plain status check is notify. Load any relevant skills from your "
+    "available skill set before answering. Follow ~/.agents/AGENTS.md rules."
+)
 
 
 def token() -> str:
@@ -57,6 +73,44 @@ def audit(event_id: str, entry: dict) -> None:
         json.dump({"event_id": event_id, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **entry}, f)
 
 
+def classify_with_pi(text: str, metadata: dict | None = None) -> dict:
+    """Classify via a full headless Pi session (rules + skills loaded)."""
+    import json as _json
+
+    prompt = (
+        f"{PI_PROMPT}\n\n"
+        f"Metadata: {_json.dumps(metadata or {})}\n"
+        f"Message: {text[:4000]}"
+    )
+    cmd = [PI_BIN, "-p", prompt]
+    env = dict(os.environ)
+    env["PATH"] = os.path.expanduser("~/Library/pnpm") + ":" + env.get("PATH", "")
+    try:
+        r = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=180, env=env,
+        )
+        content = r.stdout.strip()
+    except Exception as exc:
+        return {"outcome": "needs-triage", "reason": f"pi error: {exc}", "confidence": 0.0}
+
+    # Pi print mode may wrap JSON in prose or fences; extract the first JSON object.
+    match = re.search(r"\{.*\}", content, re.S)
+    if not match:
+        return {"outcome": "needs-triage", "reason": f"no JSON from pi: {content[:200]}", "confidence": 0.0}
+    try:
+        parsed = _json.loads(match.group(0))
+        outcome = parsed.get("outcome", "needs-triage")
+        if outcome not in ("ignore", "notify", "advise", "investigate", "draft-issue", "urgent", "needs-triage"):
+            outcome = "needs-triage"
+        return {
+            "outcome": outcome,
+            "reason": parsed.get("reason", ""),
+            "confidence": float(parsed.get("confidence", 0.0)),
+        }
+    except Exception as exc:
+        return {"outcome": "needs-triage", "reason": f"parse error: {exc}", "confidence": 0.0}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
@@ -79,7 +133,15 @@ def main() -> int:
                     audit(event["id"], {"verdict": "drop", "reason": reason})
                     processed += 1
                 else:
-                    result = classify(event.get("text", ""), event.get("metadata"))
+                    forced = forced_outcome(event)
+                    if forced:
+                        result = {
+                            "outcome": forced,
+                            "reason": "operator escalation rule (degraded/down/error/outage)",
+                            "confidence": 1.0,
+                        }
+                    else:
+                        result = classify_with_pi(event.get("text", ""), event.get("metadata"))
                     audit(event["id"], {"verdict": "classify", "result": result})
                     if not args.dry_run:
                         if result["outcome"] in ("ignore",):
