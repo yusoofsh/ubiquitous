@@ -103,8 +103,11 @@ def dispatch_hermes(issue: dict) -> int:
         "--no-restore-cwd",
     ]
     Path(RESULT_DIR).mkdir(parents=True, exist_ok=True)
-    out = open(Path(RESULT_DIR) / "dispatch.out", "a")
-    err = open(Path(RESULT_DIR) / "dispatch.err", "a")
+    # Truncate per dispatch so the result file only ever holds this issue's
+    # output; otherwise a later dispatch inherits the previous issue's
+    # summary and the approval message shows the wrong work.
+    out = open(Path(RESULT_DIR) / "dispatch.out", "w")
+    err = open(Path(RESULT_DIR) / "dispatch.err", "w")
     proc = subprocess.Popen(
         cmd, stdout=out, stderr=err, start_new_session=True,
     )
