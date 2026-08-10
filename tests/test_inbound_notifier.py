@@ -1,7 +1,5 @@
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "issue_worker"))
 
@@ -18,24 +16,6 @@ class NotifierFormatTest(unittest.TestCase):
         self.assertEqual(nf.subject(event), "m365-teams: abc123")
 
 
-class WorkResultTest(unittest.TestCase):
-    def test_extract_session_and_response(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "evt.out"
-            p.write_text(
-                "reasoning box noise\n\n"
-                "session_id: 20260810_123456_abc\n"
-                "The deliverable is done and verified.\n"
-            )
-            result = nf.extract_work_result(p)
-        self.assertIn("session 20260810_123456_abc", result)
-        self.assertIn("The deliverable is done", result)
-
-    def test_extract_partial_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = Path(tmp) / "evt.out"
-            p.write_text("partial reasoning only")
-            self.assertEqual(nf.extract_work_result(p), "partial reasoning only")
 
     def test_format_title_status(self):
         event = {

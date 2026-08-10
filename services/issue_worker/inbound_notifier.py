@@ -12,12 +12,13 @@ digest file flushed at 09:00 and 17:00 WIB. draft-issue verdicts create a
 GitHub issue in the routed repository and add it to Project #1. Dead-letter
 counts post an alert when they increase.
 
-Work-worthy outcomes (draft-issue, investigate, urgent, advise) also spawn a
-detached native agent run -- ``hermes chat -q -Q --safe-mode`` -- whose
-streaming output (reasoning, session id, final response) lands in
-~/.hermes/agent_work/<event>.out. Later ticks post finished runs to the
-thread; the session id lets the operator resume/steer with
-``hermes chat --resume <id>``. Printing nothing = silent tick.
+Work-worthy outcomes (draft-issue, investigate, urgent, advise) start a
+gateway-native agent run: the notifier mints a fresh Discord thread, creates
+a one-shot agent cron job whose delivery targets that thread
+(``discord:<channel>:<thread>``), and fires it with ``hermes cron run``. The
+run streams its reply into the thread; replying inside the thread continues
+the session, so the operator sees and steers the work there. Finished jobs
+are cleaned up on later ticks. Printing nothing = silent tick.
 
 Secrets: OUTBOX_TOKEN from env or ~/.hermes/.env (0600, shared with the
 gateway; the gateway ignores this key).
@@ -54,21 +55,17 @@ ROUTING = [
 FALLBACK_REPO = "yusoofsh/ubiquitous"
 PROJECT_NUMBER = os.environ.get("PROJECT_NUMBER", "1")
 PROJECT_OWNER = os.environ.get("PROJECT_OWNER", "yusoofsh")
-WORK_DIR = os.path.expanduser("~/.hermes/agent_work")
+JOBS_JSON = os.path.expanduser("~/.hermes/cron/jobs.json")
+WORK_JOBS_FILE = os.path.expanduser("~/.hermes/agent_work/jobs.json")
+DISCORD_API = "https://discord.com/api/v10"
 WORK_CHECKOUT = os.environ.get(
     "WORKER_CHECKOUT", "/Users/yusoofsh/Developer/Playground/ubiquitous"
 )
 WORK_OUTCOMES = {"draft-issue", "investigate", "urgent", "advise"}
-WORK_STALE_SECONDS = 600  # file silence this long without a session id => failure
 # Restricted toolset: no cronjob/discord/kanban/homeassistant so a working
 # agent cannot mutate the scheduler or send platform messages behind the
 # operator's back. Everything else needed for real work stays.
 WORK_TOOLSETS = "terminal,file,skills,session_search,memory,context_engine,delegation,browser"
-HERMES_BIN = os.environ.get(
-    "HERMES_BIN",
-    "/Users/yusoofsh/.hermes/hermes-agent/venv/bin/python "
-    "/Users/yusoofsh/.hermes/hermes-agent/hermes",
-)
 
 
 def work_prompt(event: dict) -> str:
@@ -95,75 +92,122 @@ def work_prompt(event: dict) -> str:
     )
 
 
-def spawn_agent_work(event: dict) -> bool:
-    """Start a detached `hermes chat -q` run for a work-worthy event.
+def mint_work_thread(token: str, channel_id: str, title: str) -> dict | None:
+    """Create a public Discord thread for the work; returns the thread object."""
+    body = json.dumps({
+        "name": (f"work: {title}")[:100],
+        "type": 11,  # public thread
+        "auto_archive_duration": 1440,
+    }).encode()
+    req = urllib.request.Request(
+        f"{DISCORD_API}/channels/{channel_id}/threads",
+        data=body, method="POST",
+        headers={
+            "Authorization": f"Bot {token}",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.loads(resp.read().decode())
+    except Exception as exc:
+        print(f"thread mint failed: {exc}", file=sys.stderr)
+        return None
 
-    Output streams to ~/.hermes/agent_work/<event_id>.out (the reasoning box
-    and session id appear as the run progresses). Returns False when a file
-    already exists for this event (already spawned).
-    """
-    Path(WORK_DIR).mkdir(parents=True, exist_ok=True)
-    out = Path(WORK_DIR) / f"{event['id']}.out"
-    if out.exists():
-        return False
-    cmd = HERMES_BIN.split()[:1] + ["-u"] + HERMES_BIN.split()[1:] + [
-        "chat", "-q", work_prompt(event),
-        "-Q", "--safe-mode", "--in", WORK_CHECKOUT, "-t", WORK_TOOLSETS,
+
+def _set_job_toolsets(name: str) -> None:
+    """Pin enabled_toolsets on the job so the working agent cannot mutate
+    the scheduler or send platform messages."""
+    try:
+        data = json.loads(Path(JOBS_JSON).read_text())
+        jobs = data.get("jobs", {})
+        for job in jobs.values():
+            if isinstance(job, dict) and job.get("name") == name:
+                job["enabled_toolsets"] = WORK_TOOLSETS.split(",")
+        Path(JOBS_JSON).write_text(json.dumps(data, indent=1))
+    except Exception as exc:
+        print(f"job toolset pin failed: {exc}", file=sys.stderr)
+
+
+def spawn_work_job(event: dict, env: dict) -> str | None:
+    """Mint a thread, create a one-shot agent cron job delivering into it,
+    and fire it. Returns the thread link for the announcement, or None."""
+    token = env.get("DISCORD_BOT_TOKEN", "")
+    channel = env.get("DISCORD_HOME_CHANNEL", "")
+    if not token or not channel:
+        print("missing DISCORD_BOT_TOKEN/HOME_CHANNEL for work job",
+              file=sys.stderr)
+        return None
+    thread = mint_work_thread(token, channel, subject(event))
+    if not thread:
+        return None
+    thread_id = thread.get("id", "")
+    guild_id = thread.get("guild_id", "")
+    link = f"https://discord.com/channels/{guild_id}/{thread_id}"
+    name = f"work-{event['id'][:8]}"
+    deliver = f"discord:{channel}:{thread_id}"
+    cmd = [
+        "hermes", "cron", "create", "0 0 1 1 *", work_prompt(event),
+        "--name", name, "--deliver", deliver, "--repeat", "1",
     ]
-    with open(out, "w") as f:
-        try:
-            subprocess.Popen(
-                cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
-            )
-        except Exception as exc:
-            print(f"agent work spawn failed: {exc}", file=sys.stderr)
-            return False
-    return True
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        print(f"work job create failed: {r.stderr[:200]}", file=sys.stderr)
+        return None
+    _set_job_toolsets(name)
+    r2 = subprocess.run(
+        ["hermes", "cron", "run", name],
+        capture_output=True, text=True, timeout=60,
+    )
+    if r2.returncode != 0:
+        print(f"work job fire failed: {r2.stderr[:200]}", file=sys.stderr)
+    # Remember the job so later ticks can remove it once it has run.
+    state = load_json(WORK_JOBS_FILE, {"jobs": {}})
+    state["jobs"][name] = {"thread": link, "created_at": time.time()}
+    save_json(WORK_JOBS_FILE, state)
+    return link
 
 
-def extract_work_result(path: Path) -> str:
-    """Session id + final response from a finished -q run."""
-    text = path.read_text(errors="replace")
-    marker = "session_id:"
-    if marker in text:
-        tail = text.split(marker, 1)[1]
-        lines = tail.splitlines()
-        sid = (lines[0] if lines else "").strip()
-        response = "\n".join(lines[1:]).strip()
-        return f"session {sid}\n{response}" if response else f"session {sid}"
-    return text.strip()[-1500:]
-
-
-def post_completed_work() -> list:
-    """Post finished agent runs and move them out of the work dir."""
+def cleanup_finished_jobs() -> list:
+    """Remove finished work-* jobs; returns announcement lines."""
+    state = load_json(WORK_JOBS_FILE, {"jobs": {}})
     posts = []
-    now = time.time()
-    for path in sorted(Path(WORK_DIR).glob("*.out")):
-        try:
-            age = now - path.stat().st_mtime
-        except OSError:
-            continue
-        text = path.read_text(errors="replace")
-        done = "session_id:" in text
-        stale = age > WORK_STALE_SECONDS
+    for name, meta in list(state.get("jobs", {}).items()):
+        r = subprocess.run(
+            ["hermes", "cron", "runs", name],
+            capture_output=True, text=True, timeout=60,
+        )
+        out = (r.stdout + r.stderr).lower()
+        done = any(word in out for word in ("succeeded", "completed", "failed"))
+        stale = time.time() - meta.get("created_at", 0) > 7200
         if not done and not stale:
             continue
-        result = extract_work_result(path)
-        if not result:
-            path.unlink(missing_ok=True)
-            continue
-        suffix = ".done" if done else ".failed"
-        posts.append(f"[agent work] {path.stem}\n{result[:1800]}")
-        path.rename(path.with_suffix(suffix))
+        subprocess.run(
+            ["hermes", "cron", "remove", name],
+            capture_output=True, text=True, timeout=60,
+        )
+        del state["jobs"][name]
+        if done:
+            posts.append(
+                f"[agent work] done — {meta.get('thread', name)}, "
+                "reply inside the thread to steer"
+            )
+    save_json(WORK_JOBS_FILE, state)
     return posts
 
 
 def load_env() -> dict:
-    env = {"OUTBOX_TOKEN": os.environ.get("OUTBOX_TOKEN", "")}
+    env = {
+        "OUTBOX_TOKEN": os.environ.get("OUTBOX_TOKEN", ""),
+        "DISCORD_BOT_TOKEN": os.environ.get("DISCORD_BOT_TOKEN", ""),
+        "DISCORD_HOME_CHANNEL": os.environ.get("DISCORD_HOME_CHANNEL", ""),
+    }
     if Path(ENV_FILE).exists():
         for line in Path(ENV_FILE).read_text().splitlines():
-            if line.startswith("OUTBOX_TOKEN="):
-                env["OUTBOX_TOKEN"] = line.split("=", 1)[1].strip()
+            key, _, value = line.partition("=")
+            key = key.strip()
+            if key in env:
+                env[key] = value.strip()
     return env
 
 
@@ -331,19 +375,25 @@ def tick() -> str:
                 posts.append(f"{subject(event)} [draft-issue] -> {url}")
             else:
                 posts.append(format_event(event, outcome))
-        # Native worker: work-worthy outcomes spawn a detached agent run;
-        # its result is posted by post_completed_work() on a later tick.
+        # Native worker: work-worthy outcomes get a dedicated Discord thread
+        # and a gateway agent run that delivers into it (see + steer there).
         if outcome in WORK_OUTCOMES:
-            spawn_agent_work(event)
+            link = spawn_work_job(event, env)
+            if link:
+                posts.append(
+                    f"{subject(event)} [agent work] — {link} "
+                    "(reply inside the thread to steer)"
+                )
         # ack after formatting regardless of delivery path
         outbox_request(token, "POST", "/ack", {"id": event["id"]})
     if posts:
-        posts.extend(post_completed_work())
         out = "\n\n".join(posts)
     else:
-        completed = post_completed_work()
-        if completed:
-            out = "\n\n".join(completed)
+        out = ""
+    # Remove finished work jobs; announce their completion.
+    completed = cleanup_finished_jobs()
+    if completed:
+        out = (out + "\n\n" if out else "") + "\n".join(completed)
 
     # 2. Digest flush at 09:00 / 17:00 WIB.
     hour = now_wib_hour()
