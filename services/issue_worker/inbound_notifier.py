@@ -90,11 +90,18 @@ def save_json(path: str, value) -> None:
 
 def subject(event: dict) -> str:
     """The thread line: channel + text snippet, truncated."""
-    text = (event.get("text") or "").strip().splitlines()
-    first = (text[0] if text else "")[:100]
-    if not first:
-        first = event.get("source_id", "message")[:60]
-    return f"{event.get('channel', 'inbound')}: {first}"
+    lines = (event.get("text") or "").strip().splitlines()
+    if not lines:
+        return f"{event.get('channel', 'inbound')}: {(event.get('source_id', 'message') or 'message')[:60]}"
+    # For buffered conversations the final message carries the intent
+    # ("mas" / "minta tolong cek" / "kapan jadwal maintenance electgo ya" ->
+    # the last line is the actual request); standalone messages use the
+    # first line as before.
+    if (event.get("metadata") or {}).get("conversation"):
+        snippet = lines[-1][:100]
+    else:
+        snippet = lines[0][:100]
+    return f"{event.get('channel', 'inbound')}: {snippet}"
 
 
 def format_event(event: dict, status: str) -> str:
@@ -126,8 +133,12 @@ def create_issue(event: dict, repo: str) -> str | None:
         capture_output=True, text=True, timeout=60,
     )
     verdict = event.get("verdict") or {}
-    first_line = ((event.get("text") or "").strip().splitlines() or [""])[0]
-    title = first_line[:80] or f"{event.get('channel', 'inbound')} request"
+    lines = (event.get("text") or "").strip().splitlines() or [""]
+    if (event.get("metadata") or {}).get("conversation"):
+        snippet = lines[-1][:80]
+    else:
+        snippet = lines[0][:80]
+    title = snippet or f"{event.get('channel', 'inbound')} request"
     body = (
         f"Auto-classified inbound request ({verdict.get('outcome')}).\n\n"
         f"- channel: {event.get('channel')}\n"
