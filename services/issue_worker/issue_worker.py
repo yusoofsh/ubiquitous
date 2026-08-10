@@ -161,7 +161,7 @@ def tick() -> str:
             current["summary"] = read_dispatch_result()[:300] or "completed"
             save_state(state)
             out = (
-                f"[needs approval] #{current['number']} {current['title']} — "
+                f"#{current['number']} {current['title']} [needs approval] — "
                 "reply `approve #<number>` on the issue to close."
             )
 
@@ -181,7 +181,7 @@ def tick() -> str:
             state["current"] = None
             save_state(state)
             out = (
-                f"[closed] #{current['number']} {current.get('title', '')} — "
+                f"#{current['number']} {current.get('title', '')} [closed] — "
                 "approved via issue comment"
             )
 
@@ -199,7 +199,7 @@ def tick() -> str:
                 "dispatch_pid": pid,
             }
             save_state(state)
-            out = f"[working] #{issue['number']} {issue['title']}"
+            out = f"#{issue['number']} {issue['title']} [working]"
 
     return out
 
